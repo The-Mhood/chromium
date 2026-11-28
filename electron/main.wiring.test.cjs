@@ -169,11 +169,11 @@ function makeWebContents(id) {
         if (method === 'Page.addScriptToEvaluateOnNewDocument') { cdpStub.injectedScripts.push(params); return Promise.resolve({ identifier: `script-${Math.random().toString(36).slice(2)}` }); }
         if (method === 'Page.removeScriptToEvaluateOnNewDocument') return Promise.resolve({});
         if (method === 'Page.getFrameTree') return Promise.resolve({ frameTree: { frame: { id: 'frame-0' }, childFrames: [] } });
-        if (method === 'Runtime.getIsolatedContext') {
+        if (method === 'Page.createIsolatedWorld') {
           const world = (params && params.worldName) || 'cc-popup';
           let next = cdpStub.worldContexts.get(world);
           if (next === undefined) { next = world === 'cc-links' ? 4000 : nextPopupContext += 1; cdpStub.worldContexts.set(world, next); }
-          return Promise.resolve({ contextId: next });
+          return Promise.resolve({ executionContextId: next });
         }
         if (method === 'Runtime.evaluate') return later({ result: { value: cdpStub.stateValue } });
         return Promise.reject(new Error('no CDP: ' + method));
@@ -540,6 +540,33 @@ test('main process wiring (Electron stub)', async t => {
   };
   const findInspector = known => winStub().contentView.__views.find(v => !known.has(v));
   const closeTabs = async (...ids) => { for (const id of ids) await calls.ipcHandles.get('core:close')(fakeEvent(), id); };
+
+  await t.test('refocusing a tab that redirected does NOT reload it from scratch', async () => {
+    // Regression: lastRequested held the pre-redirect URL and was only
+    // cleared on failure/destroy. After a redirect the tab shows the FINAL
+    // url, but refocus-navigate compared against the stale requested url,
+    // saw a mismatch, and re-navigated — "switching away and back shows it
+    // as if reloaded from scratch". The commit must adopt the committed
+    // (post-redirect) url as the new baseline.
+    const { view } = await freshTab('redir-1', 'https://start.example.com/', { holdCommit: true });
+    const wc = view.webContents;
+    // Count loads so a spurious reload is detectable.
+    let loads = 0;
+    const origLoad = wc.loadURL;
+    wc.loadURL = url => { loads += 1; return origLoad(url); };
+    // The destination 302s to the final url and commits there (the initial
+    // load was held back via holdCommit, so this is the real commit event).
+    wc.__url = 'https://final.example.com/';
+    wc.emit('did-commit-navigation');
+    // Re-focus the tab: the renderer navigates to the url it shows (final).
+    await calls.ipcHandles.get('core:focus')(fakeEvent(), 'redir-1', true);
+    await calls.ipcHandles.get('core:navigate')(fakeEvent(), 'redir-1', 'https://final.example.com/');
+    await settle();
+    assert.equal(loads, 0, 'the refocus did not reload the redirected tab');
+    assert.equal(wc.__url, 'https://final.example.com/', 'the tab still shows the final url');
+    wc.loadURL = origLoad;
+    await closeTabs('redir-1');
+  });
 
   await t.test('a frozen tab gets a recovery card; reload force-crashes the renderer', async () => {
     // The field report: cinelove.live loaded to its language dialog, then
@@ -1442,6 +1469,46 @@ test('main process wiring (Electron stub)', async t => {
     }
   });
 
+  await t.test('double-click: the link-world context is learned via Page.createIsolatedWorld (not a fake method)', async () => {
+    // Regression: the link-world execution context used to be resolved with
+    // Runtime.getIsolatedContext — a method that does NOT exist in CDP. The
+    // call failed silently, linkContextIds stayed empty, every %CC-LINK%
+    // console message was rejected, and the double-click channel never
+    // delivered ("double-click has never responded") even though the
+    // in-page script was installed. The context must instead be learned via
+    // Page.createIsolatedWorld (the real command, which reuses the world by
+    // name). This test does NOT emit Runtime.executionContextCreated — the
+    // context must come from the syncPageScripts → refreshLinkContexts path.
+    cdpStub.pageStateEnabled = true;
+    cdpStub.attachEnabled = true;
+    try {
+      const { view: page } = await freshTab('dci-1', 'https://site.test/page');
+      const started = Date.now();
+      while (!cdpMessageListener && Date.now() - started < 2000) await new Promise(resolve => setTimeout(resolve, 25));
+      // Let refreshLinkContexts (async, after the scripts are installed)
+      // resolve the cc-links world via Page.createIsolatedWorld.
+      await new Promise(resolve => setTimeout(resolve, 200));
+      const url = 'https://site.test/article';
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
+      await settle();
+      const tab = await freshTab('dci-tab', url);
+      // The link world's context id (4000 in the stub) must already be
+      // registered — no executionContextCreated event was emitted above.
+      emitCdp('Runtime.consoleAPICalled', { type: 'log', executionContextId: 4000, args: [{ type: 'string', value: '%CC-LINK% ' + JSON.stringify({ t: 'dialog', url, text: 'Article', media: false, isTop: true, crossOrigin: false }) }] }, page.webContents);
+      await new Promise(resolve => setTimeout(resolve, 100));
+      assert.ok(!winStub().contentView.__views.includes(tab.view), 'the double-click closed the first click tab');
+      const dialogsNow = BrowserWindowStub.windows.filter(w => w.__dialog);
+      assert.equal(dialogsNow.length, 1, 'the link-options dialog opened from the learned context');
+      assert.equal(dialogsNow.at(-1).__shown, true, 'the dialog is shown');
+    } finally {
+      await closeTabs('dci-1', 'dci-tab');
+      for (const w of BrowserWindowStub.windows.filter(w => w.__dialog)) if (!w.__destroyed) w.close();
+      cdpStub.pageStateEnabled = false;
+      cdpStub.attachEnabled = false;
+    }
+  });
+
   await t.test('a scripted popup that redirects across domains is STILL blocked (the popunder rule keeps working)', async () => {
     cdpStub.pageStateEnabled = false;
     cdpStub.attachEnabled = false;
@@ -1786,15 +1853,21 @@ test('main process wiring (Electron stub)', async t => {
     const { view: page } = await freshTab('ad-1', 'https://movies.example.com/watch/1838');
     try {
       const opensBefore = calls.sends.filter(s => s.channel === 'core:open-tab').length;
-      const noticesBefore = calls.sends.filter(s => s.channel === 'core:popup-blocked').length;
+      const logFile = path.join(userDataDir, 'chromiumcore.log');
+      const logBefore = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
       clickOn(page.webContents);
       page.webContents.__openHandler({ url: LWTZ, disposition: 'foreground-tab' });
       await settle();
       assert.equal(calls.sends.filter(s => s.channel === 'core:open-tab').length, opensBefore,
         'no tab was opened for the interstitial landing');
-      assert.equal(calls.sends.filter(s => s.channel === 'core:popup-blocked').length, noticesBefore + 1,
-        'the block was reported with the interstitial reason');
-      assert.equal(calls.sends.filter(s => s.channel === 'core:popup-blocked').at(-1).payload.reason, 'interstitial-ad');
+      // Assert on the log, not the channel notice: the user-visible notice is
+      // rate-limited to one per five seconds and an earlier test may own the
+      // slot, which made the channel-count assertion flaky (reason 6 != 7).
+      const logAfter = fs.readFileSync(logFile, 'utf8');
+      const entry = logAfter.slice(logBefore).split('\n').find(l => l.includes(LWTZ));
+      assert.ok(entry, 'the open was logged as a decision');
+      assert.ok(entry.includes('"reason":"interstitial-ad"'), 'the reason names the interstitial fingerprint');
+      assert.ok(entry.includes('"decision":"deny"'), 'the decision was deny');
     } finally {
       await closeTabs('ad-1');
     }

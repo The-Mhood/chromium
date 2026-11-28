@@ -502,8 +502,13 @@ async function readPagePopupState(contents, atMs, options = {}) {
     const settled = [];
     const reads = Promise.all(frameIds.map(async frameId => {
       try {
-        const context = await cdp.sendCommand('Runtime.getIsolatedContext', { frameId, worldName: POPUP_WORLD });
-        const result = await cdp.sendCommand('Runtime.evaluate', { expression: POPUP_STATE_EXPR, contextId: context.contextId, returnByValue: true });
+        // Page.createIsolatedWorld is the CDP command that returns an
+        // isolated world's execution context id (Runtime.getIsolatedContext
+        // does not exist in the protocol — a previous call to it failed
+        // silently in the field and starved the popup-shield arbitration).
+        // Reuses the existing cc-popup world when one is already present.
+        const context = await cdp.sendCommand('Page.createIsolatedWorld', { frameId, worldName: POPUP_WORLD });
+        const result = await cdp.sendCommand('Runtime.evaluate', { expression: POPUP_STATE_EXPR, contextId: context.executionContextId, returnByValue: true });
         const value = (result && result.result && result.result.value) || null;
         if (value) settled.push(value); // frames may settle out of order
       } catch { /* one dead frame never withholds the rest */ }
@@ -1170,7 +1175,18 @@ function wireBrowsingContents(contents, id, opts = {}) {
   // First-document commit ends the "loading card" phase: the view may
   // finally paint. (New tabs load hidden until this — a blank white doc
   // must never flash ahead of the card's own host + spinner.)
-  contents.on('did-commit-navigation', () => releaseGate(contents.id, id, 'commit'));
+  contents.on('did-commit-navigation', () => {
+    releaseGate(contents.id, id, 'commit');
+    // The document has committed: whatever URL it landed on (after any
+    // redirects) is now the tab's real address. Adopt it as the new
+    // "url we asked for" baseline so a later re-focus navigation compares
+    // against the committed URL, not the pre-redirect target — otherwise
+    // switching away and back re-navigates a redirected tab as if it were
+    // reloaded from scratch. SETTING (not clearing) keeps the failed-load
+    // match working: a load that fails never commits, so its lastRequested
+    // entry survives until did-fail-load consumes it.
+    lastRequested.set(contents.id, contents.getURL());
+  });
   // A new navigation (retry, unblock-reload, user typing) ends the blocked /
   // failed card: let the document through again (hidden until it commits).
   // The layout must be re-applied HERE: clearing the hold-back without a
@@ -1832,8 +1848,14 @@ function refreshLinkContexts(contents, entry) {
       })(tree.frameTree, 0);
       await Promise.all(frameIds.map(async frameId => {
         try {
-          const context = await withTimeout(cdp.sendCommand('Runtime.getIsolatedContext', { frameId, worldName: LINK_WORLD }), 'link world', 1500);
-          const contextId = context && (context.contextId || context.executionContextId);
+          // Page.createIsolatedWorld returns the cc-links world's execution
+          // context id (reusing the existing world by name). The old
+          // Runtime.getIsolatedContext call does not exist in CDP and failed
+          // silently, which left linkContextIds empty — every %CC-LINK%
+          // console message was then rejected and the double-click channel
+          // never delivered ("double-click has never responded").
+          const context = await withTimeout(cdp.sendCommand('Page.createIsolatedWorld', { frameId, worldName: LINK_WORLD }), 'link world', 1500);
+          const contextId = context && (context.executionContextId || context.contextId);
           if (contextId) entry.linkContextIds.add(contextId);
         } catch { /* the frame has no link world yet (about:blank, mid-load) */ }
       }));
