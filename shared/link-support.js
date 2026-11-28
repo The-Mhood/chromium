@@ -62,6 +62,14 @@
 
     var state = { pending: null, last: null, lastBlank: null, rightTap: null, cooldownUntil: 0 };
 
+    /** Does the clicked anchor match the recorded one? Uses the stable
+     *  href+position key (see anchorKey) so a re-rendered DOM node with
+     *  the same destination still counts as the same link. */
+    function sameAnchor(record, anchor, href, event) {
+      if (!record) return false;
+      return record.key === anchorKey(anchor, href, event);
+    }
+
     function emit(payload) {
       try { console.log(MAGIC + JSON.stringify(payload)); } catch (error) { /* channel unavailable; the page must not break */ }
     }
@@ -89,6 +97,20 @@
         if (node && node.nodeType === 1 && node.tagName === 'A' && node.href) return node;
       }
       return null;
+    }
+
+    /** Stable identity for an anchor across clicks. Element identity
+     *  (`===`) breaks when the page re-renders the DOM between the two
+     *  clicks (SPA router, ad refresh) — the second click lands on a
+     *  DIFFERENT node with the same href, and the strict match rejects it,
+     *  so the double-click never fires. Compare the resolved href (the
+     *  link's actual destination) plus the click position: two clicks on
+     *  the same link at the same spot are a double-click regardless of
+     *  which DOM node the renderer happened to create. */
+    function anchorKey(anchor, href, event) {
+      var x = 0, y = 0;
+      try { if (event && typeof event.clientX === 'number') { x = Math.round(event.clientX); y = Math.round(event.clientY); } } catch (error) { /* ignore */ }
+      return href + '|' + x + ',' + y;
     }
 
     /** Only http(s) links are handled — mailto:, tel:, javascript:, data:
@@ -184,8 +206,8 @@
         // double-click (the first tap was a trackpad two-finger tap, which
         // arrives as contextmenu, not click). Dialog, no navigation — this
         // check precedes both first-click paths so no tab/navigation starts.
-        if (state.rightTap && state.rightTap.anchor === anchor && Date.now() - state.rightTap.at < SECOND_CLICK_MS) {
-          state.last = { anchor: anchor, href: href, at: Date.now() };
+        if (state.rightTap && sameAnchor(state.rightTap, anchor, href, event) && Date.now() - state.rightTap.at < SECOND_CLICK_MS) {
+          state.last = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: Date.now() };
           state.rightTap = null;
           state.cooldownUntil = Date.now() + 400;
           event.preventDefault(); // the click is the double, not a fresh navigation
@@ -206,23 +228,23 @@
         // "Download attached media" action.)
         var target = (anchor.target || '').toLowerCase();
         if ((target === '_blank' || target === '_new') && !anchor.download && !isMediaUrl(href)) {
-          state.last = { anchor: anchor, href: href, at: Date.now() };
-          if (state.lastBlank && state.lastBlank.anchor === anchor && Date.now() - state.lastBlank.at < SECOND_CLICK_MS) {
+          state.last = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: Date.now() };
+          if (state.lastBlank && sameAnchor(state.lastBlank, anchor, href, event) && Date.now() - state.lastBlank.at < SECOND_CLICK_MS) {
             state.lastBlank = null;
             state.cooldownUntil = Date.now() + 400;
             event.preventDefault(); // do not open a SECOND new-tab for the double-click
             openDialog();
             return;
           }
-          state.lastBlank = { anchor: anchor, href: href, at: Date.now() };
+          state.lastBlank = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: Date.now() };
           return;
         }
 
         // Second click on the anchor we just deferred: a double-click.
         // Cancel the single-click navigation and open the options dialog —
         // the page must NOT navigate.
-        if (state.pending && state.pending.anchor === anchor && Date.now() - state.pending.at < SECOND_CLICK_MS) {
-          state.last = { anchor: anchor, href: href, at: Date.now() };
+        if (state.pending && sameAnchor(state.pending, anchor, href, event) && Date.now() - state.pending.at < SECOND_CLICK_MS) {
+          state.last = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: Date.now() };
           cancelPending();
           state.cooldownUntil = Date.now() + 400;
           event.preventDefault(); // the page must NOT navigate on a double-click
@@ -244,8 +266,8 @@
         // timer, or it would commit the OLD anchor early (and the user's
         // latest click — the one that should win — would be lost).
         cancelPending();
-        state.pending = { anchor: anchor, href: href, at: Date.now(), urlBefore: location.href, timer: null };
-        state.last = { anchor: anchor, href: href, at: Date.now() };
+        state.pending = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: Date.now(), urlBefore: location.href, timer: null };
+        state.last = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: Date.now() };
         event.preventDefault();
         state.pending.timer = setTimeout(commitPending, COMMIT_DELAY_MS);
       } catch (error) {
@@ -267,7 +289,7 @@
           for (i = 0; i < nodes.length; i += 1) {
             if (nodes[i] === state.pending.anchor) {
               var lastHref = state.pending.href;
-              state.last = { anchor: state.pending.anchor, href: lastHref, at: Date.now() };
+              state.last = { anchor: state.pending.anchor, href: lastHref, key: state.pending.key, at: Date.now() };
               cancelPending();
               state.cooldownUntil = Date.now() + 400;
               openDialog();
@@ -281,7 +303,7 @@
         if (state.lastBlank) {
           for (i = 0; i < nodes.length; i += 1) {
             if (nodes[i] === state.lastBlank.anchor) {
-              state.last = { anchor: state.lastBlank.anchor, href: state.lastBlank.href, at: Date.now() };
+              state.last = { anchor: state.lastBlank.anchor, href: state.lastBlank.href, key: state.lastBlank.key, at: Date.now() };
               state.lastBlank = null;
               state.cooldownUntil = Date.now() + 400;
               openDialog();
@@ -309,9 +331,9 @@
         var href = safeHref(anchor);
         if (!href) return;
         var now = Date.now();
-        var pendingHit = state.pending && state.pending.anchor === anchor && now - state.pending.at < SECOND_CLICK_MS;
-        var blankHit = state.lastBlank && state.lastBlank.anchor === anchor && now - state.lastBlank.at < SECOND_CLICK_MS;
-        var rightHit = state.rightTap && state.rightTap.anchor === anchor && now - state.rightTap.at < SECOND_CLICK_MS;
+        var pendingHit = state.pending && sameAnchor(state.pending, anchor, href, event) && now - state.pending.at < SECOND_CLICK_MS;
+        var blankHit = state.lastBlank && sameAnchor(state.lastBlank, anchor, href, event) && now - state.lastBlank.at < SECOND_CLICK_MS;
+        var rightHit = state.rightTap && sameAnchor(state.rightTap, anchor, href, event) && now - state.rightTap.at < SECOND_CLICK_MS;
         if (!pendingHit && !blankHit && !rightHit) {
           // A lone tap on a link: remember it, and do NOT show the native
           // menu. The menu can't be kept: on Windows/Mac trackpads the
@@ -322,12 +344,12 @@
           // the same treatment: the follow-up tap within the double window
           // opens the options dialog, which offers everything the menu's
           // link actions did (open in tab/window, copy, download).
-          state.rightTap = { anchor: anchor, href: href, at: now };
+          state.rightTap = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: now };
           event.preventDefault();
           return;
         }
         // Second tap of a double: the dialog, and no context menu.
-        state.last = { anchor: anchor, href: href, at: now };
+        state.last = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: now };
         cancelPending();
         state.lastBlank = null;
         state.rightTap = null;

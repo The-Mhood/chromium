@@ -1218,14 +1218,18 @@ function wireBrowsingContents(contents, id, opts = {}) {
   // CDP-independent: the field environment where no double-click route
   // used to work.
   //
-  // CRITICAL: this stands down when the in-page world is present AND its
-  // channel is alive (linkIdentifier set). before-mouse-event fires in the
-  // input pipeline BEFORE the click reaches the page, so an always-on
-  // fallback would win the race against the in-page route and substitute
-  // cursor-coordinate + elementFromPoint guesses for the in-page route's
-  // exact trusted-DOM anchor. On a healthy tab the in-page route is
-  // strictly better. serveLinkDialog's cooldown still dedupes any rare
-  // overlap.
+  // The in-page world is the PRIMARY route, but it is NOT guaranteed to be
+  // alive: its console.log channel requires the cc-links execution context
+  // id to match linkContextIds (anti-spoofing). If that match fails — a
+  // re-attach where the context event already fired, a renderer restart,
+  // a debugger held by DevTools — the in-page route emits into a void and
+  // linkIdentifier is STILL set, so an older "stand down when linkIdentifier
+  // is set" gate left BOTH routes dead: the double-click "has never
+  // responded" in the field. This fallback is therefore ALWAYS armed: it
+  // resolves the anchor under the cursor WITHOUT the debugger
+  // (executeJavaScript — see resolveDoubleClickedAnchor), so it is fully
+  // CDP-independent. serveLinkDialog's cooldown dedupes any overlap with
+  // the in-page route: whichever fires first wins, the other is suppressed.
   //
   // The second press only counts when the page did NOT navigate in between
   // (a same-frame link that already navigated is unrecoverable — the second
@@ -1235,8 +1239,6 @@ function wireBrowsingContents(contents, id, opts = {}) {
   contents.on('before-mouse-event', (_event, input) => {
     try {
       if (!input || input.type !== 'mouseDown' || input.button !== 'left') return;
-      const entry = syncQueue.get(contents.id);
-      if (entry && entry.linkIdentifier) { lastMouseDown = null; return; } // in-page route owns this tab
       const nowMs = Date.now();
       if (lastMouseDown &&
           nowMs - lastMouseDown.at < LINK_SECOND_CLICK_MS &&
@@ -1244,10 +1246,9 @@ function wireBrowsingContents(contents, id, opts = {}) {
           contents.getURL() === lastMouseDown.url) {
         lastMouseDown = null;
         resolveDoubleClickedAnchor(contents, input.x, input.y).then(href => {
-          // Re-check at resolve time: the world may have self-healed in the
-          // meantime, in which case the in-page route is back in charge.
-          const current = syncQueue.get(contents.id);
-          if (current && current.linkIdentifier) return;
+          // Re-check at resolve time: the in-page route may have delivered
+          // the dialog already (its console channel came back); the cooldown
+          // in serveLinkDialog suppresses this one if so.
           if (href) serveLinkDialog({ url: href, sourceContentsId: contents.id, sourceTabId: tabIdOfContents(contents), route: 'mouse-fallback' });
           else console.log('[link] mouse-fallback: no anchor under the cursor', JSON.stringify({ x: input.x, y: input.y, url: contents.getURL() }));
         }).catch(error => { console.warn('[link] mouse-fallback resolve failed:', error.message); });
@@ -1463,6 +1464,12 @@ function wireBrowsingContents(contents, id, opts = {}) {
   contents.on('did-finish-load', () => {
     onTitle(contents.getTitle() || safeHost(contents.getURL() || 'https://example.com'));
     issueHidden.delete(id); // a finished load has no blocked/failed state
+    // Backup baseline: if did-commit-navigation was missed (SPA navigation,
+    // a redirect chain where the commit event fired before the listener was
+    // attached, a renderer restart), the finished load is the moment the
+    // document is real. Adopt its URL so a re-focus does not compare
+    // against a stale pre-redirect target and reload the tab from scratch.
+    lastRequested.set(contents.id, contents.getURL());
     // A committed document also ends any frozen/crashed state: the retry
     // landed (the card the store dismissed is confirmed stale — clear it).
     if (unresponsiveContents.delete(contents.id)) send('core:tab-responsive', { id });

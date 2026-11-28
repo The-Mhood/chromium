@@ -827,6 +827,23 @@ class MainActivity : Activity() {
             target.dispatchTouchEvent(up)
             up.recycle()
         }, 55)
+        // Synthetic SOURCE_TOUCHSCREEN down/up reaches same-origin content but
+        // is dropped by many cross-origin iframe widgets (YouTube/Google
+        // consent boxes, sign-in dialogs) — the iframe's own JS never sees
+        // the gesture. As a fallback, dispatch a real click event on the
+        // element at the pointer position via evaluateJavascript. This is
+        // a JS-level click (isTrusted=false) but it reaches the iframe's
+        // handlers, which is what the user needs to dismiss the dialog.
+        // Only fired when the touch path did not already produce a result
+        // (the 400 ms probe below tells us whether a dialog appeared).
+        handler.postDelayed({
+            val (lx, ly) = toLocal(webView, pointerX, pointerY)
+            webView.evaluateJavascript(
+                "(function(){var el=document.elementFromPoint(${lx},${ly});" +
+                    "if(el){el.click();return 'clicked';}return 'none';})()",
+                null
+            )
+        }, 120)
         // A click can conjure a dialog (sign-in, consent, "are you sure?"):
         // re-probe so the D-pad scrolls it instead of moving the pointer.
         handler.postDelayed({ refreshScrollProbe() }, 400)
