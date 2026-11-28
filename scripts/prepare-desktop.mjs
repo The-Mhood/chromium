@@ -34,7 +34,7 @@ const manifest = {
   scripts: { start: 'electron-forge start', package: 'electron-forge package', make: 'electron-forge make', test: 'node --test electron/popup-blocker.test.cjs electron/ad-signals.test.cjs electron/fullscreen-state.test.cjs electron/protection.test.cjs electron/youtube-shield.test.cjs electron/log.test.cjs electron/main.wiring.test.cjs shared/link-support.test.js' },
   config: { forge: './forge.config.cjs' },
   dependencies: { '@ghostery/adblocker-electron': '2.20.3', '@ghostery/adblocker': '2.20.3', 'cross-fetch': '^4.1.0', tldts: '^7.0.0' },
-  devDependencies: { electron: '45.5.0', '@electron-forge/cli': '7.11.2', '@electron-forge/maker-zip': '7.11.2', '@electron-forge/maker-dmg': '7.11.2', '@electron-forge/maker-squirrel': '7.11.2' },
+  devDependencies: { electron: '45.5.0', '@electron-forge/cli': '7.11.2', '@electron-forge/maker-zip': '7.11.2', '@electron-forge/maker-dmg': '7.11.2', '@electron-forge/maker-squirrel': '7.11.2', npm: '^10.9.0' },
 };
 await fs.writeFile(path.join(stage, 'package.json'), JSON.stringify(manifest, null, 2) + '\n');
 // Only the pure-JS runtime deps are needed to run the unit tests (the test
