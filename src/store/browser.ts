@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { initialFilters, pageDetails, safeUrl } from '../lib/data';
-import type { Bookmark, BrowserTab, FilterList, NativeStats, Page, Protection } from '../types';
+import type { Bookmark, BrowserTab, FilterList, FullscreenState, NativeStats, Page, Protection, TabIssue } from '../types';
 
 interface BrowserState {
   tabs: BrowserTab[];
@@ -14,8 +14,18 @@ interface BrowserState {
   searchEngine: string;
   doNotTrack: boolean;
   nativeStats: NativeStats | null;
+  fullscreenState: FullscreenState;
+  tabIssues: Record<string, TabIssue>;
   activityCleared: boolean;
+  // Per-tab navigation sequence: tabId -> count of user navigations issued
+  // for that tab. It advances ONLY when that specific tab is navigated, so
+  // focusing an already-loaded tab (a plain switch) leaves the number alone
+  // while a retry of the same url bumps it — which is exactly the signal the
+  // main process needs to reload an unchanged url (the "Try again" case)
+  // without reloading a tab the user merely switched to.
+  navSeq: Record<string, number>;
   toast: { text: string; tone: 'success' | 'info' | 'error'; key: number } | null;
+  setFullscreenState: (state: FullscreenState) => void;
   navigatePage: (page: Exclude<Page, 'external'>) => void;
   newTab: (url?: string, title?: string) => void;
   closeTab: (id: string) => void;
@@ -34,6 +44,9 @@ interface BrowserState {
   removeBookmark: (id: string) => void;
   setPreference: (key: 'theme' | 'searchEngine' | 'doNotTrack', value: string | boolean) => void;
   setNativeStats: (stats: NativeStats) => void;
+  setTabIssue: (id: string, issue: TabIssue | null) => void;
+  retryUnresponsive: () => void;
+  removeTab: (id: string) => void;
   clearActivity: () => void;
   notify: (text: string, tone?: 'success' | 'info' | 'error') => void;
   dismissToast: () => void;
@@ -56,8 +69,12 @@ export const useBrowser = create<BrowserState>()(persist((set, get) => ({
   searchEngine: 'google',
   doNotTrack: true,
   nativeStats: null,
+  fullscreenState: { media: false, window: false },
+  tabIssues: {},
   activityCleared: false,
+  navSeq: {},
   toast: null,
+  setFullscreenState: (fullscreenState) => set({ fullscreenState }),
   navigatePage: (page) => {
     const detail = pageDetails[page];
     get().navigate(`core://${detail.path}`);
@@ -80,6 +97,19 @@ export const useBrowser = create<BrowserState>()(persist((set, get) => ({
     });
   },
   focusTab: (id) => set({ activeTabId: id }),
+  removeTab: (id) => set(state => {
+    // The main process already closed this tab (e.g. it was a repeat popup).
+    const index = state.tabs.findIndex(item => item.id === id);
+    if (index < 0) return {};
+    const tabs = state.tabs.filter(item => item.id !== id);
+    const tabIssues = { ...state.tabIssues };
+    delete tabIssues[id];
+    if (!tabs.length) {
+      const replacement = tab(crypto.randomUUID(), 'New Tab', 'core://newtab');
+      return { tabs: [replacement], activeTabId: replacement.id, tabIssues };
+    }
+    return { tabs, tabIssues, activeTabId: state.activeTabId === id ? tabs[Math.max(0, index - 1)].id : state.activeTabId };
+  }),
   navigate: (input) => {
     const url = safeUrl(input, get().searchEngine);
     const detail = Object.values(pageDetails).find(item => url === `core://${item.path}`);
@@ -87,7 +117,22 @@ export const useBrowser = create<BrowserState>()(persist((set, get) => ({
     if (!detail && !url.startsWith('core://')) {
       try { title = new URL(url).hostname.replace(/^www\./, ''); } catch { title = 'New Tab'; }
     }
-    set(state => ({ tabs: state.tabs.map(item => item.id === state.activeTabId ? { ...item, url, title, history: [...item.history.slice(0, item.historyIndex + 1), url], historyIndex: item.historyIndex + 1 } : item) }));
+    set(state => {
+      // A fresh navigation supersedes any earlier blocked/failed state for
+      // the tab the user is navigating from.
+      const tabIssues = { ...state.tabIssues };
+      delete tabIssues[state.activeTabId];
+      return {
+        // The retry token (per tab, see the state field): the App's
+        // navigation effect keys on the active tab's sequence, so navigating
+        // to the SAME url the tab already shows (the "Try again" button after
+        // a failed load, re-typing the address) bumps it and the effect
+        // re-fires — while switching away and back never bumps it.
+        navSeq: { ...state.navSeq, [state.activeTabId]: (state.navSeq[state.activeTabId] || 0) + 1 },
+        tabIssues,
+        tabs: state.tabs.map(item => item.id === state.activeTabId ? { ...item, url, title, history: [...item.history.slice(0, item.historyIndex + 1), url], historyIndex: item.historyIndex + 1 } : item)
+      };
+    });
   },
   moveHistory: (direction) => {
     set(state => ({ tabs: state.tabs.map(item => {
@@ -114,6 +159,26 @@ export const useBrowser = create<BrowserState>()(persist((set, get) => ({
   removeBookmark: (id) => set(state => ({ bookmarks: state.bookmarks.filter(item => item.id !== id) })),
   setPreference: (key, value) => set({ [key]: value } as Partial<BrowserState>),
   setNativeStats: (nativeStats) => set({ nativeStats }),
+  setTabIssue: (id, issue) => set(state => {
+    const tabIssues = { ...state.tabIssues };
+    if (issue) tabIssues[id] = issue; else delete tabIssues[id];
+    return { tabIssues };
+  }),
+  retryUnresponsive: () => {
+    // The unresponsive card's "Reload page": the SMART reload. The main
+    // process force-crashes the frozen renderer before reloading, so the
+    // retry actually lands (a plain reload queues behind the dead JS). This
+    // is not a navigation — no history entry, no navSeq bump. If the retry
+    // then fails to load, main raises a 'failed' card; when its document
+    // commits, core:tab-responsive clears this card (a no-op by then).
+    const id = get().activeTabId;
+    window.chromiumCore?.tabAction(id, 'reload');
+    set(state => {
+      const tabIssues = { ...state.tabIssues };
+      delete tabIssues[id];
+      return { tabIssues };
+    });
+  },
   clearActivity: () => set({ activityCleared: true, nativeStats: { ads: 0, trackers: 0, popups: 0, threats: 0, events: [] } }),
   notify: (text, tone = 'success') => set({ toast: { text, tone, key: Date.now() } }),
   dismissToast: () => set({ toast: null }),
