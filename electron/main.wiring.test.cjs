@@ -1853,15 +1853,21 @@ test('main process wiring (Electron stub)', async t => {
     const { view: page } = await freshTab('ad-1', 'https://movies.example.com/watch/1838');
     try {
       const opensBefore = calls.sends.filter(s => s.channel === 'core:open-tab').length;
-      const noticesBefore = calls.sends.filter(s => s.channel === 'core:popup-blocked').length;
+      const logFile = path.join(userDataDir, 'chromiumcore.log');
+      const logBefore = fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').length : 0;
       clickOn(page.webContents);
       page.webContents.__openHandler({ url: LWTZ, disposition: 'foreground-tab' });
       await settle();
       assert.equal(calls.sends.filter(s => s.channel === 'core:open-tab').length, opensBefore,
         'no tab was opened for the interstitial landing');
-      assert.equal(calls.sends.filter(s => s.channel === 'core:popup-blocked').length, noticesBefore + 1,
-        'the block was reported with the interstitial reason');
-      assert.equal(calls.sends.filter(s => s.channel === 'core:popup-blocked').at(-1).payload.reason, 'interstitial-ad');
+      // Assert on the log, not the channel notice: the user-visible notice is
+      // rate-limited to one per five seconds and an earlier test may own the
+      // slot, which made the channel-count assertion flaky (reason 6 != 7).
+      const logAfter = fs.readFileSync(logFile, 'utf8');
+      const entry = logAfter.slice(logBefore).split('\n').find(l => l.includes(LWTZ));
+      assert.ok(entry, 'the open was logged as a decision');
+      assert.ok(entry.includes('"reason":"interstitial-ad"'), 'the reason names the interstitial fingerprint');
+      assert.ok(entry.includes('"decision":"deny"'), 'the decision was deny');
     } finally {
       await closeTabs('ad-1');
     }
