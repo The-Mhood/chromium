@@ -164,6 +164,17 @@ function safeHost(url) {
   try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return 'Unknown website'; }
 }
 
+/** A URL whose path ends in a downloadable-file extension. These are
+ *  treated as downloads, not navigations, so the ad/popup filters never
+ *  block them and the hidden-download pipeline picks them up instead. */
+function isDownloadUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    return /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|dmg|exe|msi|apk|apks|pkg|deb|rpm|snap|jar|war|iso|img|dvd|mp4|webm|ogv|ogg|mov|mkv|m4v|avi|mp3|m4a|aac|flac|wav|opus|pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|epub|mobi|azw3)$/i.test(parsed.pathname);
+  } catch { return false; }
+}
 function recordBlocked(type, url, sourceUrl) {
   const fields = { Ad: 'ads', Tracker: 'trackers', 'Pop-up': 'popups', Threat: 'threats' };
   state.stats[fields[type]] += 1;
@@ -835,6 +846,15 @@ async function handleWindowOpen(details, contents) {
     logPopup({ source: safeHost(sourceUrl), url: details.url, disposition, decision: 'deny', reason: 'scheme', created: false });
     return;
   }
+  // A download-shaped open (a link to a .zip/.apk/.mp4/... with
+  // target=_blank or a programmatic window.open) is a download, not a
+  // popup — route it to the hidden-download pipeline and deny the
+  // browsing-context open. Ad/popup blocking is untouched for pages.
+  if (isDownloadUrl(url)) {
+    logPopup({ source: safeHost(sourceUrl), url, disposition, decision: 'allow', reason: 'download', created: false });
+    startHiddenDownload(url, sourceUrl);
+    return;
+  }
   // Slow double-click, CDP-INDEPENDENT: the second fresh open of the same
   // destination while the first is still pending (the claim made by the
   // first click in handleLinkClickOpen). It decides on the dedup state
@@ -1303,6 +1323,14 @@ function wireBrowsingContents(contents, id, opts = {}) {
   // page keeps the anchor, so a real double still resolves.
   let lastMouseDown = null;
   let lastContextMenu = null;
+  // Suppress the native OS context menu on every browsing tab: the
+  // in-page link script (or the before-mouse-event fallback) opens the
+  // link-options dialog instead. The DOM `contextmenu` event still fires
+  // in the page, so the script's handler runs; only the OS menu is
+  // suppressed. Without this the native menu appears on Windows/Linux
+  // and steals the event before the dialog can show.
+  contents.on('context-menu', event => event.preventDefault());
+
   contents.on('before-mouse-event', (_event, input) => {
     try {
       if (!input) return;
@@ -1383,6 +1411,15 @@ function wireBrowsingContents(contents, id, opts = {}) {
     if (navigationLockFor(contents, url)) return;
     lastRequested.set(contents.id, url);
     try {
+      // A download-shaped navigation is not a page load — route it to the
+      // hidden-download pipeline and block the in-tab navigation so the
+      // browser never renders the file. Ad/popup blocking stays fully
+      // active for everything else.
+      if (isDownloadUrl(url)) {
+        event.preventDefault();
+        startHiddenDownload(url, contents.getURL());
+        return;
+      }
       if (checkPopunderNavigation(contents, url, id)) { event.preventDefault(); return; }
       if (checkImmediateNavigation(contents, url, id)) { event.preventDefault(); return; }
       if (blockInterstitial(event, url, 'navigation')) return;
@@ -1402,6 +1439,11 @@ function wireBrowsingContents(contents, id, opts = {}) {
   contents.on('will-redirect', (event, url) => {
     try { browsingUrl(url); } catch { event.preventDefault(); return; }
     try {
+      if (isDownloadUrl(url)) {
+        event.preventDefault();
+        startHiddenDownload(url, contents.getURL());
+        return;
+      }
       if (checkPopunderNavigation(contents, url, id)) { event.preventDefault(); return; }
       if (checkImmediateNavigation(contents, url, id)) { event.preventDefault(); return; }
       if (blockInterstitial(event, url, 'redirect')) return;
@@ -2411,7 +2453,7 @@ function runChromeIdleTick() {
 }
 
 function createWindow() {
-  win = new BrowserWindow({ width: 1440, height: 1000, minWidth: 850, minHeight: 620, frame: false, show: false, backgroundColor: '#f8f9fb', title: 'ChromiumCore', icon: path.join(__dirname, '../assets/icon.png'), webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
+  win = new BrowserWindow({ width: 1440, height: 1000, minWidth: 850, minHeight: 620, frame: false, show: false, fullscreenable: true, backgroundColor: '#f8f9fb', title: 'ChromiumCore', icon: path.join(__dirname, '../assets/icon.png'), webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } });
   // The application renderer is first-party UI (the New Tab quick links,
   // bookmarks): its opens are user actions on our own surface and are
   // published directly. Privileged schemes still never leave it.
