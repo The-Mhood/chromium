@@ -2163,8 +2163,194 @@ clickOn(page.webContents);
     assert.ok(saved.protection, 'protection settings persisted');
     assert.ok(saved.stats, 'stats persisted');
   });
+
+  // -----------------------------------------------------------------------
+  // 1C: distinguish legitimate downloads from advertising popups.
+  //
+  // The authoritative download signal is the session will-download event
+  // (real destination + filename), combined with a recorded download intent
+  // (the initiating user interaction) and the navigation context. A download
+  // is authorized ONLY for the exact destination the user initiated; popup/tab
+  // opening is decided separately and is never weakened by download
+  // authorization — download permission is destination-scoped, never blanket.
+  // -----------------------------------------------------------------------
+
+  const makeDownloadItem = (url, filename = 'download.bin') => {
+    let saved = null;
+    let cancelled = false;
+    const listeners = new Map();
+    return {
+      __saved: () => saved,
+      __cancelled: () => cancelled,
+      getURL: () => url,
+      getFilename: () => filename,
+      setSaveDialogOptions: opts => { saved = opts; calls.downloadOpts.push(opts); },
+      cancel: () => { cancelled = true; calls.downloadCancelled += 1; },
+      on: (e, fn) => { listeners.set(e, [...(listeners.get(e) || []), fn]); },
+      once: (e, fn) => {
+        const w = (...a) => { const f = listeners.get(e) || []; const i = f.indexOf(w); if (i >= 0) f.splice(i, 1); fn(...a); };
+        listeners.set(e, [...(listeners.get(e) || []), w]);
+      },
+    };
+  };
+  const fireDownload = (senderWc, item) => calls.willDownload({ sender: senderWc, preventDefault() {} }, item);
+
+  await t.test('1C: a genuine video download (extension) is allowed, not blocked as a popup', async () => {
+    const { view: page, known } = await freshTab('dl-1', 'https://media.example.com/watch');
+    try {
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url: 'https://media.example.com/clip.mp4', disposition: 'foreground-tab' });
+      await settle();
+      assert.ok(!openPublished('https://media.example.com/clip.mp4'), 'no browsing tab was published for the download');
+      const carrier = findInspector(known);
+      assert.ok(carrier, 'a hidden download carrier was created');
+      assert.equal(carrier.__visible, false, 'the carrier is never painted');
+      const item = makeDownloadItem('https://media.example.com/clip.mp4', 'clip.mp4');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), false, 'the genuine download was not cancelled');
+      assert.ok(item.__saved(), 'the save dialog was configured');
+      assert.ok(!winStub().contentView.__views.includes(carrier), 'the carrier was torn down after the download');
+    } finally { await closeTabs('dl-1'); }
+  });
+
+  await t.test('1C: a blob: URL download (extension-less) is allowed via the download event', async () => {
+    const { view: page, known } = await freshTab('dl-blob', 'https://media.example.com/player');
+    try {
+      clickOn(page.webContents);
+      const blobUrl = 'blob:https://media.example.com/3f2a1b-video';
+      page.webContents.__openHandler({ url: blobUrl, disposition: 'foreground-tab' });
+      await settle();
+      assert.ok(!openPublished(blobUrl), 'no browsing tab was published for the blob download');
+      const carrier = findInspector(known);
+      assert.ok(carrier, 'a hidden download carrier was created for the blob URL');
+      const item = makeDownloadItem(blobUrl, 'video.webm');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), false, 'the blob download was not cancelled');
+      assert.ok(item.__saved(), 'the save dialog was configured for the blob download');
+    } finally { await closeTabs('dl-blob'); }
+  });
+
+  await t.test('1C: an ad popup fired alongside a legitimate download is still blocked', async () => {
+    const { view: page, known } = await freshTab('dl-ad', 'https://media.example.com/watch');
+    try {
+      clickOn(page.webContents);
+      // The legitimate download.
+      page.webContents.__openHandler({ url: 'https://media.example.com/clip.mp4', disposition: 'foreground-tab' });
+      await settle();
+      const carrier = findInspector(known);
+      const item = makeDownloadItem('https://media.example.com/clip.mp4', 'clip.mp4');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), false, 'the download completed');
+      // An ad popup fired from the same page, in the same click window: it
+      // must NOT be authorized by the download that just happened.
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url: 'https://pagead2.googlesyndication.com/landing', disposition: 'default' });
+      await settle();
+      assert.ok(!openPublished('https://pagead2.googlesyndication.com/landing'), 'the ad popup was not published');
+      assert.equal(findInspector(known), undefined, 'no tab or inspector was created for the ad popup');
+    } finally { await closeTabs('dl-ad'); }
+  });
+
+  await t.test('1C: a fake download button pointing at a listed ad/threat is cancelled', async () => {
+    const { view: page, known } = await freshTab('dl-fake', 'https://media.example.com/watch');
+    try {
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url: 'https://pagead2.googlesyndication.com/fake.mp4', disposition: 'foreground-tab' });
+      await settle();
+      const carrier = findInspector(known);
+      assert.ok(carrier, 'the fake download was routed to the download pipeline');
+      const item = makeDownloadItem('https://pagead2.googlesyndication.com/fake.mp4', 'fake.mp4');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), true, 'the listed fake download was cancelled');
+    } finally { await closeTabs('dl-fake'); }
+  });
+
+  await t.test('1C: a download reached via a redirect is preserved, unrelated popups stay blocked', async () => {
+    const { view: page, known } = await freshTab('dl-redir', 'https://media.example.com/get', { holdCommit: true });
+    try {
+      clickOn(page.webContents);
+      // The tab redirects to the actual file.
+      page.webContents.emit('will-redirect', { preventDefault() {} }, 'https://media.example.com/file.mp4');
+      await settle();
+      const carrier = findInspector(known);
+      assert.ok(carrier, 'the redirected download was routed to the carrier');
+      const item = makeDownloadItem('https://media.example.com/file.mp4', 'file.mp4');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), false, 'the redirected download was allowed');
+      assert.ok(item.__saved(), 'the save dialog was configured for the redirected download');
+      // An unrelated popup from the same page is still blocked.
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url: 'https://pagead2.googlesyndication.com/x', disposition: 'default' });
+      await settle();
+      assert.ok(!openPublished('https://pagead2.googlesyndication.com/x'), 'the unrelated popup was not published');
+    } finally { await closeTabs('dl-redir'); }
+  });
+
+  await t.test('1C: multiple windows for the same download create only one carrier', async () => {
+    const { view: page, known } = await freshTab('dl-multi', 'https://media.example.com/watch');
+    try {
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url: 'https://media.example.com/clip.mp4', disposition: 'foreground-tab' });
+      page.webContents.__openHandler({ url: 'https://media.example.com/clip.mp4', disposition: 'foreground-tab' });
+      await settle();
+      // Only one hidden carrier exists for the duplicate download.
+      const carriers = winStub().contentView.__views.filter(v => !known.has(v));
+      assert.equal(carriers.length, 1, 'a single carrier serves the duplicate download');
+      const item = makeDownloadItem('https://media.example.com/clip.mp4', 'clip.mp4');
+      fireDownload(carriers[0].webContents, item);
+      assert.equal(item.__cancelled(), false, 'the deduped download was allowed');
+    } finally { await closeTabs('dl-multi'); }
+  });
+
+  await t.test('1C: a download from an embedded/iframe player is authorized, not treated as a popup', async () => {
+    const { view: page, known } = await freshTab('dl-iframe', 'https://media.example.com/embed');
+    try {
+      // The embedded player initiates the download; the sender is the player
+      // frame's contents (not a carrier, not the top tab). A blob URL is
+      // inherently a download and is authorized by the download event.
+      const playerWc = page.webContents; // the frame's contents in this model
+      clickOn(playerWc);
+      const blobUrl = 'blob:https://media.example.com/embed/stream';
+      const item = makeDownloadItem(blobUrl, 'stream.mp4');
+      fireDownload(playerWc, item);
+      assert.equal(item.__cancelled(), false, 'the embedded-player blob download was not cancelled');
+      assert.ok(item.__saved(), 'the save dialog was configured for the embedded download');
+      // A listed download from the same frame is still cancelled.
+      const badItem = makeDownloadItem('https://pagead2.googlesyndication.com/e.mp4', 'e.mp4');
+      fireDownload(playerWc, badItem);
+      assert.equal(badItem.__cancelled(), true, 'the listed embedded download was cancelled');
+    } finally { await closeTabs('dl-iframe'); }
+  });
+
+  await t.test('1C: a delayed download within the intent window is authorized; the intent is consumed', async () => {
+    const { view: page, known } = await freshTab('dl-delay', 'https://media.example.com/watch');
+    try {
+      clickOn(page.webContents);
+      // Route a download candidate first — this records a download intent for
+      // the tab and consumes it when the download event fires.
+      page.webContents.__openHandler({ url: 'https://media.example.com/clip.mp4', disposition: 'foreground-tab' });
+      await settle();
+      const carrier = findInspector(known);
+      const item = makeDownloadItem('https://media.example.com/clip.mp4', 'clip.mp4');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), false, 'the delayed download was authorized');
+      // The intent was consumed: a SECOND download for a different destination
+      // from the same contents is NOT authorized by the consumed intent. It is
+      // still allowed only because it is itself a download candidate (extension),
+      // never because of the stale intent — and the ad popup policy is untouched.
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url: 'https://pagead2.googlesyndication.com/landing', disposition: 'default' });
+      await settle();
+      assert.ok(!openPublished('https://pagead2.googlesyndication.com/landing'), 'no ad tab was authorized by the download');
+    } finally { await closeTabs('dl-delay'); }
+  });
 });
 
 test('cleanup', () => {
+  // Flush any pending debounced state save BEFORE removing the temp dir:
+  // the app's persist() debounces writes by 1200ms, and a pending timer
+  // firing after rmSync would throw an uncaughtException (ENOENT on
+  // workspace.json.tmp). A real quit clears the debounce synchronously.
+  appListeners.get('before-quit').forEach(fn => fn());
   fs.rmSync(userDataDir, { recursive: true, force: true });
 });

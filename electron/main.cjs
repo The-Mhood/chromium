@@ -175,6 +175,22 @@ function isDownloadUrl(url) {
     return /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|dmg|exe|msi|apk|apks|pkg|deb|rpm|snap|jar|war|iso|img|dvd|mp4|webm|ogv|ogg|mov|mkv|m4v|avi|mp3|m4a|aac|flac|wav|opus|pdf|doc|docx|xls|xlsx|ppt|pptx|txt|csv|epub|mobi|azw3)$/i.test(parsed.pathname);
   } catch { return false; }
 }
+/** A blob: or object: URL. These are generated per-download by the page
+ *  (URL.createObjectURL) and are inherently downloads, not navigations —
+ *  the browser fires will-download for them. They carry no file extension
+ *  and no host, so they must be recognized by protocol, not by extension. */
+function isBlobOrObjectUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  return /^(blob|object):/i.test(url);
+}
+/** A URL that is unambiguously a download by shape: a file extension or a
+ *  blob/object URL. Used to route clear-cut downloads to the download
+ *  pipeline. Extension-less downloads (/get/file?id=123, redirect chains)
+ *  are NOT decided here — they are authorized by the actual will-download
+ *  event plus a recorded download intent (see downloadIntents). */
+function isDownloadCandidate(url) {
+  return isDownloadUrl(url) || isBlobOrObjectUrl(url);
+}
 function recordBlocked(type, url, sourceUrl) {
   const fields = { Ad: 'ads', Tracker: 'trackers', 'Pop-up': 'popups', Threat: 'threats' };
   state.stats[fields[type]] += 1;
@@ -839,18 +855,27 @@ async function handleWindowOpen(details, contents) {
   const disposition = details.disposition || 'default';
   let url;
   try {
-    url = browsingUrl(details.url);
+    // blob:/object: URLs are inherently downloads (the page generated them
+    // per-download); they carry no host, so the HTTP-only navigation guard
+    // would reject them before the download check. Let them through so the
+    // download pipeline can authorize the actual will-download event.
+    url = isBlobOrObjectUrl(details.url) ? details.url : browsingUrl(details.url);
   } catch {
     // Privileged schemes (javascript:, data:, chrome-extension:, intent:,
     // mailto:, ...) never open a browsing context in this browser.
     logPopup({ source: safeHost(sourceUrl), url: details.url, disposition, decision: 'deny', reason: 'scheme', created: false });
     return;
   }
-  // A download-shaped open (a link to a .zip/.apk/.mp4/... with
-  // target=_blank or a programmatic window.open) is a download, not a
-  // popup — route it to the hidden-download pipeline and deny the
-  // browsing-context open. Ad/popup blocking is untouched for pages.
-  if (isDownloadUrl(url)) {
+  // A download-shaped open (a link to a .zip/.apk/.mp4/..., a blob:/object:
+  // URL, or target=_blank) is a download, not a popup — route it to the
+  // hidden-download pipeline and deny the browsing-context open. Ad/popup
+  // blocking is untouched for pages. An extension-less open is routed here
+  // ONLY when a recorded download intent for this contents already matches
+  // the destination — the user initiated this specific download; an ad
+  // popup fired alongside has no matching intent and keeps the full popup
+  // policy. Download authorization is destination-scoped, never blanket.
+  if (isDownloadCandidate(url) || hasDownloadIntent(contents.id, url)) {
+    noteDownloadIntent(contents.id, url, sourceUrl);
     logPopup({ source: safeHost(sourceUrl), url, disposition, decision: 'allow', reason: 'download', created: false });
     startHiddenDownload(url, sourceUrl);
     return;
@@ -1405,7 +1430,7 @@ function wireBrowsingContents(contents, id, opts = {}) {
   };
 
   contents.on('will-navigate', (event, url) => {
-    try { browsingUrl(url); } catch { event.preventDefault(); return; }
+    try { if (!isBlobOrObjectUrl(url)) browsingUrl(url); } catch { event.preventDefault(); return; }
     // Navigations we started (address bar, app logic) keep the user's intent;
     // renderer-initiated navigations are checked against the filters.
     if (navigationLockFor(contents, url)) return;
@@ -1414,8 +1439,13 @@ function wireBrowsingContents(contents, id, opts = {}) {
       // A download-shaped navigation is not a page load — route it to the
       // hidden-download pipeline and block the in-tab navigation so the
       // browser never renders the file. Ad/popup blocking stays fully
-      // active for everything else.
-      if (isDownloadUrl(url)) {
+      // active for everything else. An extension-less navigation is routed
+      // here only when a recorded download intent for this tab matches the
+      // destination — the user initiated this download (e.g. a redirect
+      // chain that began from a download link). Unrelated navigations keep
+      // the full popup/ad policy.
+      if (isDownloadCandidate(url) || hasDownloadIntent(id, url)) {
+        noteDownloadIntent(id, url, contents.getURL());
         event.preventDefault();
         startHiddenDownload(url, contents.getURL());
         return;
@@ -1437,9 +1467,10 @@ function wireBrowsingContents(contents, id, opts = {}) {
   });
 
   contents.on('will-redirect', (event, url) => {
-    try { browsingUrl(url); } catch { event.preventDefault(); return; }
+    try { if (!isBlobOrObjectUrl(url)) browsingUrl(url); } catch { event.preventDefault(); return; }
     try {
-      if (isDownloadUrl(url)) {
+      if (isDownloadCandidate(url) || hasDownloadIntent(id, url)) {
+        noteDownloadIntent(id, url, contents.getURL());
         event.preventDefault();
         startHiddenDownload(url, contents.getURL());
         return;
@@ -1632,6 +1663,7 @@ function wireBrowsingContents(contents, id, opts = {}) {
     immediateOpenWatches.delete(contents.id);
     unresponsiveContents.delete(contents.id);
     suppressProcessGone.delete(contents.id);
+    clearDownloadIntents(contents.id);
   });
 }
 
@@ -1658,6 +1690,52 @@ function makeTab(id) {
 // ---------------------------------------------------------------------------
 
 const downloads = new Map(); // contents id -> { view, timer, settled } (hidden download carriers)
+// Download intents: a user-initiated download (a real click on a download
+// link, a media link, or a download-shaped navigation the user triggered)
+// records the initiating interaction so the actual will-download event can be
+// distinguished from an unrelated ad popup. The intent is keyed by the
+// SOURCE contents and carries the destination + initiating URL + timestamp.
+// It is consumed by the session will-download handler and cleared on settle
+// or after a short window. This is the "initiating user interaction" signal
+// the download policy requires — it is combined with the actual download
+// event, destination and navigation context, never a single signal.
+const downloadIntents = new Map(); // source contents id -> { url, sourceUrl, atMs, consumed }
+const DOWNLOAD_INTENT_WINDOW_MS = 15000;
+
+/** Record that the user initiated a download of `url` from `sourceUrl` in
+ *  the contents identified by `contentsId`. Repeated intents for the same
+ *  destination refresh the window. */
+function noteDownloadIntent(contentsId, url, sourceUrl) {
+  if (contentsId == null || !url) return;
+  downloadIntents.set(contentsId, { url, sourceUrl, atMs: Date.now(), consumed: false });
+}
+
+/** True when there is an active, unconsumed download intent for this
+ *  contents whose destination matches `url`. The intent proves the user
+ *  initiated this specific download; an ad popup fired alongside has no
+ *  matching intent and is not authorized by it. */
+function hasDownloadIntent(contentsId, url) {
+  const intent = downloadIntents.get(contentsId);
+  if (!intent) return false;
+  if (intent.consumed) return false;
+  if (Date.now() - intent.atMs > DOWNLOAD_INTENT_WINDOW_MS) {
+    downloadIntents.delete(contentsId);
+    return false;
+  }
+  return intent.url === url;
+}
+
+/** Consume an intent (the download it authorized has been handled). */
+function consumeDownloadIntent(contentsId) {
+  const intent = downloadIntents.get(contentsId);
+  if (intent) { intent.consumed = true; downloadIntents.delete(contentsId); }
+}
+
+/** Drop all intents for a contents (on close/destroy). */
+function clearDownloadIntents(contentsId) {
+  if (contentsId != null) downloadIntents.delete(contentsId);
+}
+
 let linkDialogWin = null;
 
 /** The main window's tab id that owns a given webContents, or null. */
@@ -1686,10 +1764,11 @@ function navigateContentsForUser(view, url) {
 async function handleLinkCommit(contents, payload) {
   if (contents.isDestroyed() || !payload || typeof payload !== 'object') return;
   let url;
-  try { url = browsingUrl(payload.url); } catch { return; }
+  try { url = isBlobOrObjectUrl(payload.url) ? payload.url : browsingUrl(payload.url); } catch { return; }
   const sourceUrl = contents.getURL();
 
   if (payload.target === 'download') {
+    noteDownloadIntent(contents.id, url, sourceUrl);
     startHiddenDownload(url, sourceUrl);
     return;
   }
@@ -1697,6 +1776,13 @@ async function handleLinkCommit(contents, payload) {
     const tabId = tabIdOfContents(contents);
     const view = tabId && views.get(tabId);
     if (view) navigateContentsForUser(view, url);
+    return;
+  }
+  // A download-shaped target=_blank (an extension file or a blob:/object:
+  // URL) is a download, not a popup — route it to the download pipeline.
+  if (isDownloadCandidate(url)) {
+    noteDownloadIntent(contents.id, url, sourceUrl);
+    startHiddenDownload(url, sourceUrl);
     return;
   }
   // target: 'blank' — the browser would have opened a new tab here (the
@@ -1721,7 +1807,7 @@ function handleLinkMessage(contents, raw) {
   console.log('[link] in-page message', JSON.stringify({ t: payload.t, url: payload.url || null, contextIdOk: true }));
   if (payload.t === 'dialog') {
     let url;
-    try { url = browsingUrl(payload.url); } catch { return; }
+    try { url = isBlobOrObjectUrl(payload.url) ? payload.url : browsingUrl(payload.url); } catch { return; }
     const sourceTabId = tabIdOfContents(contents);
     // The fast (in-page) double-click route: same serve path as the
     // main-process dedup route — the cooldown dedupes the two.
@@ -1872,9 +1958,16 @@ function openBrowsingWindow(url) {
  *  turns out to be a page. */
 function startHiddenDownload(url, sourceUrl) {
   if (!win || win.isDestroyed()) return;
+  // Multiple windows for the same download (a double-click, a link that
+  // fires twice, a media control that re-issues the download): only ONE
+  // carrier is needed. An in-flight carrier for the exact same URL is
+  // reused instead of stacking duplicate hidden views.
+  for (const rec of downloads.values()) {
+    if (rec.url === url && !rec.settled) return;
+  }
   const view = new WebContentsView({ webPreferences: { session: browsingSession, contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true, navigateOnDragDrop: false } });
   const contents = view.webContents;
-  const record = { view, settled: false, timer: setTimeout(() => settleDownload(contents, record), 15000) };
+  const record = { view, settled: false, url, timer: setTimeout(() => settleDownload(contents, record), 15000) };
   downloads.set(contents.id, record);
   view.setVisible(false); // never painted, ever
   view.setBounds({ x: -1, y: -1, width: 0, height: 0 });
@@ -2625,18 +2718,36 @@ app.whenReady().then(() => {
     callback({ requestHeaders });
   });
   browsingSession.on('will-download', (event, item) => {
-    // A hidden download carrier (the double-click "Download attached media"
-    // action) is only a request vehicle: once the download is handed to the
-    // save pipeline, tear the carrier down immediately.
+    // will-download is the AUTHORITATIVE download signal: it carries the
+    // real destination URL and filename. A download is authorized when it
+    // comes from one of our hidden download carriers (the double-click
+    // "Download attached media" action / a routed download link), when it
+    // is a blob:/object: URL (inherently a download, no extension/host), or
+    // when a recorded download intent for the initiating contents matches
+    // this exact destination (the user clicked this specific download).
+    // The intent is destination-scoped and consumed here, so authorizing a
+    // download NEVER authorizes an unrelated popup — popup/tab opening is
+    // decided separately by the popup policy and is not touched by this
+    // handler. A listed ad/threat download is still cancelled regardless.
+    const sender = event && event.sender;
+    const senderId = sender && !sender.isDestroyed() ? sender.id : null;
     try {
-      const sender = event && event.sender;
-      if (sender && downloads.has(sender.id)) settleDownload(sender, downloads.get(sender.id));
+      if (senderId && downloads.has(senderId)) {
+        settleDownload(sender, downloads.get(senderId));
+      }
     } catch { /* never block the download itself */ }
     try {
       const url = item.getURL();
+      const authorized = isBlobOrObjectUrl(url) || (senderId && hasDownloadIntent(senderId, url));
+      if (senderId && authorized && !isBlobOrObjectUrl(url)) consumeDownloadIntent(senderId);
+      if (authorized) {
+        logPopup({ source: 'download', url, decision: 'allow', reason: 'user-download', created: false });
+      }
       const hit = engine.matchMainFrame(url, '');
       if (hit) {
         // Adware pattern: an "download" that is actually an ad/threat domain.
+        // Cancelled even when a download intent exists — intent authorizes
+        // the user's download, not a listed malicious destination.
         const source = event && event.sender && !event.sender.isDestroyed() ? event.sender.getURL() : '';
         recordBlocked(hit, url, source || url);
         logPopup({ source: source || 'unknown', url, decision: 'deny', reason: 'listed-download', created: false });
