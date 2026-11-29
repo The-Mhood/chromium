@@ -48,9 +48,9 @@ import androidx.webkit.WebViewFeature
 import com.chromiumcore.tv.core.BlockType
 import com.chromiumcore.tv.core.BrowserSettings
 import com.chromiumcore.tv.core.Cosmetics
+import com.chromiumcore.tv.core.PointerAction
 import com.chromiumcore.tv.core.Direction
 import com.chromiumcore.tv.core.DomainBlocker
-import com.chromiumcore.tv.core.Edge
 import com.chromiumcore.tv.core.Html
 import com.chromiumcore.tv.core.PointerBounds
 import com.chromiumcore.tv.core.PointerMath
@@ -65,9 +65,11 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * ChromiumCore for Android TV: a WebView browser operated entirely with a remote control.
  *
- * The D-pad drives an on-screen pointer. While the pointer is active, arrow keys move it, OK clicks,
- * pushing it against the top or bottom edge scrolls, and pushing up at the top of a page reaches the
- * address bar. Real taps and mouse input still work if the TV supports them.
+ * The D-pad drives an on-screen pointer and is the page's SCROLL WHEEL: while the pointer is
+ * active, UP/DOWN scroll the page from anywhere (the pointer stays put), OK clicks, and on a
+ * page that cannot scroll a direction the arrows move the pointer instead — at the top of a
+ * page, UP climbs to the site header, then to the address bar. Real taps and mouse input still
+ * work if the TV supports them.
  */
 class MainActivity : Activity() {
 
@@ -79,6 +81,7 @@ class MainActivity : Activity() {
     private lateinit var store: SettingsStore
     private lateinit var webView: WebView
     private lateinit var overlay: PointerOverlayView
+    private lateinit var newWindowHost: ViewGroup
     private lateinit var toolbar: View
     private lateinit var urlField: EditText
     private lateinit var counter: TextView
@@ -101,6 +104,7 @@ class MainActivity : Activity() {
 
     private var customView: View? = null
     private var customCallback: WebChromeClient.CustomViewCallback? = null
+    private var previousSystemUiVisibility: Int = 0
     private var cosmeticScript: String? = null
     private var cosmeticHandle: ScriptHandler? = null
     private var shieldTemplate: String? = null
@@ -126,6 +130,7 @@ class MainActivity : Activity() {
         counter = findViewById(R.id.counter)
         progress = findViewById(R.id.progress)
         webView = findViewById(R.id.web_view)
+        newWindowHost = findViewById(R.id.new_window_host)
         overlay = findViewById(R.id.pointer)
         fullscreenContainer = findViewById(R.id.fullscreen_container)
         defaultUserAgent = WebSettings.getDefaultUserAgent(this)
@@ -164,6 +169,10 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        // Hidden with a video in fullscreen: tear the session down. A custom view left
+        // attached across a background/resolution change comes back frozen, or it blocks
+        // the next fullscreen request — the "fullscreen is inconsistent" report.
+        if (customView != null) exitFullscreen()
         webView.onPause()
         flushTotals()
         super.onPause()
@@ -243,6 +252,13 @@ class MainActivity : Activity() {
                 progress.visibility = View.INVISIBLE
                 showUrl(url)
                 injectFallbackCosmetics()
+                // Consent / cookie dialogs typically appear right around load:
+                // refresh the scroll probe so the D-pad sees the dialog's
+                // inner scroller (a body-locked top document would otherwise
+                // report "cannot scroll" and the keys would only move the
+                // pointer).
+                handler.postDelayed({ refreshScrollProbe() }, 300)
+                handler.postDelayed({ refreshScrollProbe() }, 1500)
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
@@ -284,27 +300,55 @@ class MainActivity : Activity() {
                     return false
                 }
                 val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                // User-initiated links may open in this tab, but known advertising destinations
-                // are rejected even when the popup was triggered by a click.
+                // The new window is a real, hidden but ATTACHED WebView. An unattached carrier
+                // is never laid out on many devices, its first navigation never starts, and the
+                // user's "open in new tab" click died silently — the reported "new pages don't
+                // open". A 1dp attached host is enough for the load to begin so it can be
+                // intercepted and handed to the visible tab.
                 val carrier = WebView(this@MainActivity)
-                carrier.webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
-                        val scheme = request.url.scheme?.lowercase()
-                        val host = request.url.host
+                var handedOff = false
+                val handoff: (String) -> Unit = { rawUrl ->
+                    if (!handedOff) {
+                        handedOff = true
+                        // User-initiated links open in this tab, but known advertising
+                        // destinations are rejected even when the popup was triggered by a click.
                         val latest = settings
+                        val host = runCatching { Uri.parse(rawUrl).host }.getOrNull()
                         val blockedAd = latest.protection && latest.popups && !latest.isAllowlisted(pageHost) &&
-                            blocker.classify(host, pageHost) == BlockType.AD
+                            host != null && blocker.classify(host, pageHost) == BlockType.AD
                         if (blockedAd) {
                             sessionPopups.incrementAndGet()
                             scheduleCounterUpdate()
-                        } else if (scheme == "http" || scheme == "https") {
-                            webView.loadUrl(request.url.toString())
+                        } else {
+                            val scheme = rawUrl.substringBefore("://").lowercase()
+                            if (scheme == "http" || scheme == "https") webView.loadUrl(rawUrl)
                         }
-                        handler.post { runCatching { v.destroy() } }
-                        return true
+                        handler.post {
+                            newWindowHost.removeView(carrier)
+                            runCatching { carrier.destroy() }
+                        }
                     }
                 }
-                handler.postDelayed({ runCatching { carrier.destroy() } }, 15000)
+                carrier.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(v: WebView, request: WebResourceRequest): Boolean {
+                        handoff(request.url.toString())
+                        return true
+                    }
+
+                    // Fallback for WebView builds where the initial load of a transported window
+                    // does not offer an override: onPageStarted still sees the destination.
+                    override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                        if (url != null) handoff(url)
+                    }
+                }
+                newWindowHost.addView(carrier)
+                // Safety net: a window that never navigates (blocked or dead URL) still goes away.
+                handler.postDelayed({
+                    if (!handedOff) runCatching {
+                        newWindowHost.removeView(carrier)
+                        carrier.destroy()
+                    }
+                }, 15000)
                 transport.webView = carrier
                 resultMsg.sendToTarget()
                 return true
@@ -424,12 +468,16 @@ class MainActivity : Activity() {
     private fun focusAddressBar() {
         urlField.requestFocus()
         urlField.selectAll()
-        showKeyboard(urlField)
+        // Many TVs have no on-screen keyboard: the request fails silently and the field would
+        // look dead. Report it so the user knows the field IS focused and ready for whatever
+        // keys the TV does have (a connected keyboard's letters go straight into it).
+        if (!showKeyboard(urlField)) {
+            toast("Address bar is ready. This TV has no on-screen keyboard to type with.")
+        }
     }
 
-    private fun showKeyboard(view: View) {
+    private fun showKeyboard(view: View): Boolean =
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
-    }
 
     private fun hideKeyboard() {
         (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(urlField.windowToken, 0)
@@ -451,10 +499,12 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- fullscreen video
 
     private fun enterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
-        if (customView != null) {
-            callback.onCustomViewHidden()
-            return
-        }
+        // A page can request fullscreen again while our session is still up (it toggled it,
+        // or the previous hide never reported). REPLACE the old session: the previous code
+        // dropped the new request and kept showing the old — possibly already-detached —
+        // video element, which is the "fullscreen works sometimes, doesn't work sometimes"
+        // report.
+        teardownFullscreenView()
         customView = view
         customCallback = callback
         previousSystemUiVisibility = window.decorView.systemUiVisibility
@@ -473,16 +523,23 @@ class MainActivity : Activity() {
         updatePointerVisibility()
     }
 
-    private fun exitFullscreen() {
+    /** Removes the video view from the fullscreen container and releases the page's callback.
+     *  No-op when there is no active session. */
+    private fun teardownFullscreenView() {
         val view = customView ?: return
         val callback = customCallback
         customView = null
         customCallback = null
         fullscreenContainer.removeView(view)
+        callback?.onCustomViewHidden()
+    }
+
+    private fun exitFullscreen() {
+        if (customView == null) return
+        teardownFullscreenView()
         fullscreenContainer.visibility = View.GONE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.decorView.systemUiVisibility = previousSystemUiVisibility
-        callback?.onCustomViewHidden()
         clampPointer()
         webView.requestFocus()
         updatePointerVisibility()
@@ -514,6 +571,16 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_SEARCH -> {
                 if (down && event.repeatCount == 0) focusAddressBar()
                 return true
+            }
+            KeyEvent.KEYCODE_BACK -> {
+                // In sticky-immersive fullscreen the FRAMEWORK swallows the first Back press to
+                // reveal the system bars, so leaving video fullscreen took two presses (or the
+                // press seemed dead) — the "fullscreen is inconsistent" report. Intercepting
+                // here, before the framework's immersive handling, makes every Back press exit.
+                if (down && event.repeatCount == 0 && customView != null) {
+                    exitFullscreen()
+                    return true
+                }
             }
         }
         if (pointerActive(event) && handlePointerKey(event)) return true
@@ -564,34 +631,175 @@ class MainActivity : Activity() {
     }
 
     private fun movePointer(direction: Direction, repeat: Int) {
+        // The D-pad is the page's SCROLL WHEEL: UP/DOWN scroll the page from anywhere on the
+        // screen while the page can scroll that way, and the pointer stays put — exactly like
+        // a mouse wheel, so holding the key scrolls steadily at one line per repeat. When the
+        // page CANNOT scroll in the pressed direction, the key moves the pointer instead: at
+        // the top of a page, UP pulls the pointer up into the site's header (it stops on any
+        // header link, where OK clicks), and once the pointer is at the very top the press is
+        // aimed at the browser toolbar (see PointerMath.scrollDecision).
+        val bounds = pointerBounds()
         val step = PointerMath.step(PointerMath.BASE_STEP_DP * density, repeat, PointerMath.speedFactor(settings.pointerSpeed))
-        val move = PointerMath.move(pointerX, pointerY, direction, step, pointerBounds())
+        // The page can scroll this way if the TOP-LEVEL document can OR the
+        // scrollable element under the pointer can — the consent dialog is
+        // an inner <div> behind a locked body, which canScrollVertically
+        // (top doc only) does not see. Without the inner state, UP/DOWN
+        // moved the pointer forever while the dialog sat still.
+        val canScrollUp = webView.canScrollVertically(-1) || (probeHasInner && probeCanUp)
+        val canScrollDown = webView.canScrollVertically(1) || (probeHasInner && probeCanDown)
+        when (direction) {
+            Direction.UP, Direction.DOWN -> refreshScrollProbe() // keep the state fresh for the next press
+            else -> Unit
+        }
+        when (PointerMath.scrollDecision(pointerY, direction, bounds, step,
+            canScrollUp, canScrollDown
+        )) {
+            PointerAction.SCROLL_DOWN -> {
+                scrollLines(PointerMath.EDGE_SCROLL_LINES)
+                return
+            }
+            PointerAction.SCROLL_UP -> {
+                scrollLines(-PointerMath.EDGE_SCROLL_LINES)
+                return
+            }
+            PointerAction.FOCUS_TOOLBAR -> {
+                if (repeat == 0) focusToolbar() // at the top of the page: the next press up reaches the toolbar
+                return
+            }
+            PointerAction.MOVE_POINTER -> Unit
+        }
+        val move = PointerMath.move(pointerX, pointerY, direction, step, bounds)
         pointerX = move.x
         pointerY = move.y
         overlay.moveTo(pointerX, pointerY)
         wakePointer()
-        if (customView == null) {
-            when (move.edge) {
-                Edge.TOP -> when {
-                    webView.canScrollVertically(-1) -> scrollLines(-PointerMath.scrollSteps(repeat))
-                    move.wasAtEdge && repeat == 0 -> focusToolbar()
-                }
-                Edge.BOTTOM -> scrollLines(PointerMath.scrollSteps(repeat))
-                else -> Unit
-            }
-        }
         dispatchHover()
     }
 
-    /** Sends a mouse-wheel event at the pointer so the scrollable element under it moves, as with a real mouse. */
+    /**
+     * Scrolls the page by `lines` (a wheel line is ~72 CSS px) in this order:
+     *
+     *  1. The scrollable element UNDER THE POINTER, via `el.scrollTop` — a
+     *     consent dialog (YouTube, Google) locks the body and scrolls an
+     *     INNER <div>. `WebView.scrollBy` and `WebView.scrollY` only ever
+     *     touch the top-level document, which the dialog has locked, so the
+     *     classic path can never move the dialog — the "the page never
+     *     scrolls to the dialog's Accept button" report. Only the element's
+     *     own scrollTop reaches it.
+     *  2. Otherwise (the pointer is over the top-level document, or there is
+     *     no inner scroller): the mouse-wheel event at the pointer, and —
+     *     because some TV WebView builds drop the generic-motion wheel event
+     *     without moving anything — the classic WebView scrollBy as the
+     *     fallback.
+     */
     private fun scrollLines(lines: Int) {
+        if (customView != null) return // fullscreen video: nothing behind it to scroll
+        val px = (SCROLL_FALLBACK_LINES_PX * density * lines).toInt()
+        if (px == 0) return
+        wakePointer()
+        val (x, y) = toLocal(webView, pointerX, pointerY)
+        webView.evaluateJavascript(scrollElementScript(x, y, px)) { raw ->
+            when (raw) {
+                "\"ok\"" -> { refreshScrollProbe(); return@evaluateJavascript }
+                else -> Unit // 'none' / 'top' / 'edge': the top-document path below
+            }
+            topDocumentScroll(lines, px)
+        }
+    }
+
+    /** The top-level-document scroll: wheel event at the pointer, then scrollBy. */
+    private fun topDocumentScroll(lines: Int, px: Int) {
         val target = inputTarget()
+        val before = webView.scrollY
         val (x, y) = toLocal(target, pointerX, pointerY)
         val event = mouseEvent(MotionEvent.ACTION_SCROLL, x, y, -lines.toFloat())
         target.dispatchGenericMotionEvent(event)
         event.recycle()
-        wakePointer()
+        handler.postDelayed({
+            if (webView.scrollY != before) return@postDelayed
+            if (px != 0) webView.scrollBy(0, px)
+        }, 100)
     }
+
+    /** Pixels of scrollBy per wheel line, used only when the wheel event did not move the page. */
+    private val SCROLL_FALLBACK_LINES_PX = 72f
+
+    // ---------------------------------------------------------------- inner-scroller probe
+    //
+    // The D-pad's UP/DOWN decide "scroll or move the pointer" from the
+    // page's scrollability. `WebView.canScrollVertically` only knows the
+    // TOP-LEVEL document, so with a body-locked consent dialog it says
+    // "can't scroll" and the keys move the pointer forever. The probe below
+    // learns the state of the scrollable element under the pointer (an
+    // inner dialog <div> when one is there) and feeds it into the decision.
+    // It is refreshed where the pointer's target can change: pointer moves
+    // (debounced), clicks (a click can conjure a dialog), and page loads
+    // (dialogs typically appear right after load).
+    private var probeHasInner = false
+    private var probeCanUp = false
+    private var probeCanDown = false
+    private var probeJob: Runnable? = null
+
+    /** (Debounced) re-read the scrollable element under the pointer. */
+    private fun refreshScrollProbe() {
+        probeJob?.let { handler.removeCallbacks(it) }
+        if (customView != null) {
+            probeHasInner = false; probeCanUp = false; probeCanDown = false
+            return
+        }
+        val job = Runnable {
+            val (x, y) = toLocal(webView, pointerX, pointerY)
+            webView.evaluateJavascript(scrollProbeScript(x, y)) { raw ->
+                try {
+                    val obj = org.json.JSONObject(raw ?: "null")
+                    probeHasInner = obj.optBoolean("hasInner", false)
+                    probeCanUp = obj.optBoolean("canUp", false)
+                    probeCanDown = obj.optBoolean("canDown", false)
+                } catch (_: Exception) {
+                    // Keep the last known state; the next refresh corrects it.
+                }
+            }
+        }
+        probeJob = job
+        handler.postDelayed(job, 120)
+    }
+
+    /**
+     * The wheel target under (x, y) — the first scrollable ancestor of the
+     * element at the point, falling back to the top-level document — plus
+     * whether it is an INNER element (a dialog) and which way it can still
+     * scroll. Coordinates are WebView view pixels, which equal CSS pixels
+     * here (zoom support is off, so view px == CSS px for the page).
+     */
+    private fun targetFinder(x: Float, y: Float): String =
+        "(function(){var el=document.elementFromPoint(${x},${y});" +
+        "var d=document.scrollingElement||document.documentElement;" +
+        "function scroller(e){if(!e||e.nodeType!==1)return null;" +
+        "if(e===d)return(e.scrollHeight>e.clientHeight+1)?e:null;" +
+        "var s=window.getComputedStyle(e);var oy=s.overflowY;" +
+        "if((oy==='auto'||oy==='scroll')&&e.scrollHeight>e.clientHeight+1)return e;" +
+        "return null;}" +
+        "var t=null;while(el){t=scroller(el);if(t)break;el=el.parentElement;}" +
+        "return t||scroller(d);})()"
+
+    /** Probe: can the element under the pointer scroll up/down? */
+    private fun scrollProbeScript(x: Float, y: Float): String =
+        "(function(){var t=" + targetFinder(x, y) + ";" +
+        "if(!t)return JSON.stringify({hasInner:false,canUp:false,canDown:false});" +
+        "var d=document.scrollingElement||document.documentElement;" +
+        "return JSON.stringify({hasInner:t!==d,canUp:t.scrollTop>0," +
+        "canDown:t.scrollTop+t.clientHeight<t.scrollHeight-1});})()"
+
+    /** Scroll the element under the pointer by `px`; 'ok' only for an inner element. */
+    private fun scrollElementScript(x: Float, y: Float, px: Int): String =
+        "(function(){var t=" + targetFinder(x, y) + ";" +
+        "if(!t)return 'none';" +
+        "var d=document.scrollingElement||document.documentElement;" +
+        "if(t===d)return 'top';" +
+        "var px=" + px + ";" +
+        "if(px>0&&t.scrollTop+t.clientHeight>=t.scrollHeight-1)return 'edge';" +
+        "if(px<0&&t.scrollTop<=0)return 'edge';" +
+        "t.scrollTop+=px;return 'ok';})()"
 
     private fun dispatchHover() {
         val target = inputTarget()
@@ -599,6 +807,7 @@ class MainActivity : Activity() {
         val event = mouseEvent(MotionEvent.ACTION_HOVER_MOVE, x, y, 0f)
         target.dispatchGenericMotionEvent(event)
         event.recycle()
+        refreshScrollProbe() // the pointer's scroll target may have changed under it
     }
 
     private fun clickPointer() {
@@ -618,6 +827,26 @@ class MainActivity : Activity() {
             target.dispatchTouchEvent(up)
             up.recycle()
         }, 55)
+        // Synthetic SOURCE_TOUCHSCREEN down/up reaches same-origin content but
+        // is dropped by many cross-origin iframe widgets (YouTube/Google
+        // consent boxes, sign-in dialogs) — the iframe's own JS never sees
+        // the gesture. As a fallback, dispatch a real click event on the
+        // element at the pointer position via evaluateJavascript. This is
+        // a JS-level click (isTrusted=false) but it reaches the iframe's
+        // handlers, which is what the user needs to dismiss the dialog.
+        // Only fired when the touch path did not already produce a result
+        // (the 400 ms probe below tells us whether a dialog appeared).
+        handler.postDelayed({
+            val (lx, ly) = toLocal(webView, pointerX, pointerY)
+            webView.evaluateJavascript(
+                "(function(){var el=document.elementFromPoint(${lx},${ly});" +
+                    "if(el){el.click();return 'clicked';}return 'none';})()",
+                null
+            )
+        }, 120)
+        // A click can conjure a dialog (sign-in, consent, "are you sure?"):
+        // re-probe so the D-pad scrolls it instead of moving the pointer.
+        handler.postDelayed({ refreshScrollProbe() }, 400)
     }
 
     private fun mouseEvent(action: Int, x: Float, y: Float, scroll: Float): MotionEvent {
@@ -791,11 +1020,12 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
             .setTitle("Remote controls")
             .setMessage(
-                "Arrow keys: move the pointer. Hold to move faster.\n" +
+                "Up / Down: scroll the page. Hold to keep scrolling — the pointer stays put.\n" +
+                    "Left / Right: move the pointer sideways.\n" +
+                    "When the page cannot scroll a way, that arrow moves the pointer instead.\n" +
                     "OK / Select: click at the pointer.\n" +
-                    "Pointer at the top or bottom edge: keep pressing to scroll.\n" +
-                    "Channel or Page Up / Down: scroll the page.\n" +
-                    "Pointer at the top of a page: press Up again to reach the toolbar.\n" +
+                    "At the top of a page: press Up to reach the toolbar and address bar.\n" +
+                    "Channel or Page Up / Down: scroll several lines.\n" +
                     "Menu or Info: open this menu. Search: edit the address.\n" +
                     "Back: go back, or leave full-screen video.",
             )

@@ -8,7 +8,7 @@ const subscribe = channel => callback => {
 
 contextBridge.exposeInMainWorld('chromiumCore', {
   platform: process.platform,
-  navigate: (id, url) => ipcRenderer.invoke('core:navigate', id, url),
+  navigate: (id, url, seq) => ipcRenderer.invoke('core:navigate', id, url, seq),
   focusTab: (id, external) => ipcRenderer.invoke('core:focus', id, external),
   closeTab: id => ipcRenderer.invoke('core:close', id),
   tabAction: (id, action) => ipcRenderer.invoke('core:tab-action', id, action),
@@ -19,9 +19,19 @@ contextBridge.exposeInMainWorld('chromiumCore', {
   getStats: () => ipcRenderer.invoke('core:stats'),
   clearData: () => ipcRenderer.invoke('core:clear-data'),
   windowAction: action => ipcRenderer.send('core:window', action),
+  getEngineStatus: () => ipcRenderer.invoke('core:engine-status'),
   onTabUpdate: subscribe('core:tab-update'),
   onOpenTab: subscribe('core:open-tab'),
   onStats: subscribe('core:stats-update'),
   onChromeVisibility: subscribe('core:chrome-visibility'),
   onFullscreenState: subscribe('core:fullscreen-state'),
+  onPopupBlocked: subscribe('core:popup-blocked'),
+  onNavigationBlocked: subscribe('core:navigation-blocked'),
+  onLoadFailed: subscribe('core:load-failed'),
+  onTabUnresponsive: subscribe('core:tab-unresponsive'),
+  onTabResponsive: subscribe('core:tab-responsive'),
+  onTabClosed: subscribe('core:tab-closed'),
+  onToast: subscribe('core:toast'),
+  onDialogData: subscribe('core:dialog-data'),
+  dialogAction: (action, payload) => ipcRenderer.invoke('core:dialog', action, payload),
 });

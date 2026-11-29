@@ -7,7 +7,12 @@ import { YouTubeMark } from './Brand';
 import { Toggle } from './ui';
 
 export function Chrome() {
-  const { tabs, activeTabId, newTab, focusTab, closeTab, navigate, moveHistory, navigatePage, protection, setProtection, bookmarks, addBookmark, removeBookmark, notify } = useBrowser();
+  const { tabs, activeTabId, newTab, focusTab, closeTab, navigate, moveHistory, navigatePage, protection, setProtection, bookmarks, addBookmark, removeBookmark, notify, fullscreenState } = useBrowser();
+  // The purple active state follows the REAL native window fullscreen state
+  // (verified in the main process), not media fullscreen and not the last
+  // click: window:false while a video is in media fullscreen must keep the
+  // dot in its normal colour.
+  const fullscreenActive = fullscreenState.window;
   const active = tabs.find(tab => tab.id === activeTabId) || tabs[0];
   const [address, setAddress] = useState(active.url);
   const [popover, setPopover] = useState<'shield' | 'menu' | 'tabs' | null>(null);
@@ -17,9 +22,16 @@ export function Chrome() {
   const bookmarked = bookmarks.find(item => item.url === active.url);
 
   useEffect(() => setAddress(active.url === 'core://newtab' ? '' : active.url), [active.url, active.id]);
+  // Keep the active external tab's view ON SCREEN. The second argument is
+  // "show an external view for this tab" — it was `!popover` before, which
+  // told the main process to HIDE the page whenever a popover (or any
+  // state change with one open, e.g. submitting the address bar) touched
+  // this effect: the tab dropped back to its loading card right under the
+  // popover. Keyboard focus is the main process's own call now (it never
+  // steals it from the chrome UI), so the popover needs no special case.
   useEffect(() => {
-    if (window.chromiumCore && getPage(active.url) === 'external') window.chromiumCore.focusTab(active.id, !popover);
-  }, [popover, active.id, active.url]);
+    if (window.chromiumCore && getPage(active.url) === 'external') window.chromiumCore.focusTab(active.id, true);
+  }, [active.id, active.url]);
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey)) return;
@@ -51,7 +63,7 @@ export function Chrome() {
   const go = (page: Parameters<typeof navigatePage>[0]) => { navigatePage(page); setPopover(null); };
 
   return <header className="browser-chrome" ref={chromeRef}>
-    <div className="tab-strip"><div className="window-controls"><button className="window-dot close" aria-label="Close window" onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('close') : notify('Window controls are available in the desktop app.', 'info')} /><button className="window-dot minimize" aria-label="Minimize window" onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('minimize') : notify('Window controls are available in the desktop app.', 'info')} /><button className="window-dot maximize" aria-label="Maximize window" onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('maximize') : notify('Window controls are available in the desktop app.', 'info')} /></div>
+    <div className="tab-strip"><div className="window-controls"><button className="window-dot close" aria-label="Close window" onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('close') : notify('Window controls are available in the desktop app.', 'info')} /><button className="window-dot minimize" aria-label="Minimize window" onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('minimize') : notify('Window controls are available in the desktop app.', 'info')} /><button className="window-dot maximize" aria-label="Maximize window" onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('maximize') : notify('Window controls are available in the desktop app.', 'info')} /><button className={`window-dot fullscreen ${fullscreenActive ? 'active' : ''}`} aria-pressed={fullscreenActive} aria-label={fullscreenActive ? 'Exit fullscreen' : 'Enter fullscreen'} title={fullscreenActive ? 'Exit fullscreen (F11)' : 'Fullscreen: use the entire display (F11)'} onClick={() => window.chromiumCore ? window.chromiumCore.windowAction('fullscreen') : notify('Browser fullscreen is available in the desktop app.', 'info')} /></div>
       <div className="browser-tabs" role="tablist" aria-label="Browser tabs">{tabs.map(tab => <div className={`browser-tab ${tab.id === activeTabId ? 'selected' : ''}`} key={tab.id}><button role="tab" aria-selected={tab.id === activeTabId} className="tab-main" onClick={() => focusTab(tab.id)}>{tab.url.includes('youtube.com') ? <YouTubeMark size={16} /> : tab.url === 'core://newtab' ? <Globe2 size={14} /> : tab.url.startsWith('core://') ? <ShieldCheck size={15} className="orange" /> : <Globe2 size={14} />}<span>{tab.title}</span></button><button className="tab-close" aria-label={`Close ${tab.title} tab`} onClick={() => closeTab(tab.id)}><X size={12} /></button></div>)}</div>
       <button className="new-tab-button" aria-label="New tab" title="New tab (Ctrl+T)" onClick={() => newTab()}><Plus size={17} /></button><div className="tab-strip-space" /><button className="tab-search-button" aria-label="Search open tabs" onClick={() => setPopover(popover === 'tabs' ? null : 'tabs')}><ChevronDown size={16} /></button>
     </div>
