@@ -940,7 +940,10 @@ async function handleWindowOpen(details, contents) {
   // open record) — there the commit verdict relaxes the popunder jump rule
   // so an honest cross-domain redirect of the user's own link still works
   // without DevTools. A definite window.open record (or a plain scripted
-  // open) keeps the full jump rule.
+  // open) keeps the full jump rule. The cross-origin scripted check in
+  // the commit inspector applies regardless: `viaLinkClick` alone (fresh
+  // input, no CDP records) is the exact shape an ad script produces when
+  // it fires window.open() inside the user's click handler.
   startCommitVerification({ url, sourceUrl, viaLinkClick: likelyLinkClick });
 }
 
@@ -1009,9 +1012,13 @@ function startCommitVerification({ url, sourceUrl, viaLinkClick = false }) {
     // ad-redirect pattern. The open may have passed classifyWindowOpen on
     // fresh-input evidence (the ad fires inside the user's click handler),
     // but the committed destination jumping domains proves it is not the
-    // user's own link. Link clicks are exempt — their destination IS the
-    // link's href, and the user chose it.
-    if (!record.viaLinkClick) {
+    // user's own link. This check applies to ALL scripted opens reaching
+    // the inspector — including the `viaLinkClick` gap case (fresh input,
+    // no CDP records), which is exactly the shape an ad script produces
+    // when it fires window.open() inside the user's click handler on Mac.
+    // Only opens that took the immediate `handleLinkClickOpen` path (actual
+    // click evidence, already published) skip the inspector entirely.
+    if (true) {
       try {
         const srcDomain = getRegistrableDomain(sourceUrl);
         const dstDomain = getRegistrableDomain(finalUrl);
@@ -1295,10 +1302,41 @@ function wireBrowsingContents(contents, id, opts = {}) {
   // click sits on a different document); for target=_blank links the source
   // page keeps the anchor, so a real double still resolves.
   let lastMouseDown = null;
+  let lastContextMenu = null;
   contents.on('before-mouse-event', (_event, input) => {
     try {
-      if (!input || input.type !== 'mouseDown' || input.button !== 'left') return;
+      if (!input) return;
       const nowMs = Date.now();
+      // MAC TWO-FINGER CLICK (the platform's "double-click" gesture): a
+      // simultaneous two-finger click generates a SINGLE contextmenu event,
+      // not two mouseDown events. When CDP is down the in-page link script
+      // is not running, so the contextmenu would go unhandled and the
+      // dialog would never open ("two-finger click doesn't work"). This
+      // CDP-independent fallback resolves the anchor under the cursor and
+      // opens the dialog directly — a single contextmenu on a link IS the
+      // Mac double-click. serveLinkDialog's cooldown dedupes it against
+      // the in-page route if CDP comes back.
+      if (input.type === 'contextMenu') {
+        // Suppress the native context menu when the anchor under the
+        // cursor is a link — the dialog replaces it.
+        if (lastContextMenu && nowMs - lastContextMenu.at < LINK_SECOND_CLICK_MS) {
+          lastContextMenu = null;
+          // Second contextmenu within the window: treat as double-click.
+          resolveDoubleClickedAnchor(contents, input.x, input.y).then(href => {
+            if (href) serveLinkDialog({ url: href, sourceContentsId: contents.id, sourceTabId: tabIdOfContents(contents), route: 'contextmenu-fallback' });
+          }).catch(() => {});
+        } else {
+          // First contextmenu on a link: open the dialog directly (Mac
+          // two-finger click is one event, not two).
+          lastContextMenu = { x: input.x, y: input.y, at: nowMs };
+          resolveDoubleClickedAnchor(contents, input.x, input.y).then(href => {
+            if (href) serveLinkDialog({ url: href, sourceContentsId: contents.id, sourceTabId: tabIdOfContents(contents), route: 'contextmenu-fallback' });
+            else console.log('[link] contextmenu-fallback: no anchor under the cursor', JSON.stringify({ x: input.x, y: input.y, url: contents.getURL() }));
+          }).catch(error => { console.warn('[link] contextmenu-fallback resolve failed:', error.message); });
+        }
+        return;
+      }
+      if (input.type !== 'mouseDown' || input.button !== 'left') return;
       if (lastMouseDown &&
           nowMs - lastMouseDown.at < LINK_SECOND_CLICK_MS &&
           Math.abs(input.x - lastMouseDown.x) <= 12 && Math.abs(input.y - lastMouseDown.y) <= 12 &&
