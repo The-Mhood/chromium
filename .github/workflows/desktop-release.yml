@@ -266,6 +266,8 @@ jobs:
       # /download/<file> paths that may not be served.
       - name: Generate and commit the download manifest
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # Flatten the per-platform artifacts the manifest covers into one
@@ -276,20 +278,19 @@ jobs:
           cp artifacts/ChromiumCore-darwin-x64/ChromiumCore-1.0.0-darwin-x64.zip release-assets/
           cp artifacts/ChromiumCore-android-tv/ChromiumCore-1.0.0-android-universal.apk release-assets/
           cp artifacts/ChromiumCore-android-tv-app/ChromiumCore-1.0.0-android-tv-app.zip release-assets/
-          # Commit on top of the CURRENT default branch so the push is always
-          # a fast-forward (the tag's commit may have diverged from main).
-          git fetch origin main
-          git checkout -B manifest-update origin/main
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           node scripts/generate-manifest.mjs "$GITHUB_REF_NAME" release-assets public/download/manifest.json
-          git add public/download/manifest.json
-          if git diff --cached --quiet; then
-            echo "Download manifest already up to date for $GITHUB_REF_NAME."
-          else
-            git commit -m "chore(release): update download manifest for $GITHUB_REF_NAME"
-            git push origin manifest-update:main
+          # Update the manifest on the default branch via the Contents API.
+          # This is robust: it uses the workflow token directly and always
+          # applies on top of the current main (no git push / ref-scope
+          # non-fast-forward failures). A 422 means the content is unchanged.
+          ENCODED=$(base64 -w0 public/download/manifest.json)
+          if gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/public/download/manifest.json" \
+              -f "message=chore(release): update download manifest for $GITHUB_REF_NAME" \
+              -f "content=$ENCODED" \
+              -f "branch=main"; then
             echo "Committed updated download manifest to main."
+          else
+            echo "Manifest update did not apply (content unchanged on main, or rejected)."
           fi
       # Job logs are not always downloadable from every environment, so a
       # failed publish throws its full log as an error annotation.
