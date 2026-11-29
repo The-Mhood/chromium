@@ -1401,6 +1401,68 @@ test('main process wiring (Electron stub)', async t => {
     }
   });
 
+  await t.test('1A: a link-shaped open with no CDP records that crosses domains is blocked (Mac ad-in-click-handler)', async () => {
+    // Regression for fd19f10: an ad script firing window.open() INSIDE the
+    // user's click handler produces a foreground-tab open with fresh input
+    // but no isolated-world click record — the viaLinkClick gap case. Before
+    // the fix, viaLinkClick was exempt from the cross-origin scripted check,
+    // so the ad's domain jump published a tab (Mac ads opening on click /
+    // after playback). The cross-origin check now applies to ALL scripted
+    // opens reaching the inspector, including viaLinkClick.
+    cdpStub.pageStateEnabled = false;
+    cdpStub.attachEnabled = false;
+    try {
+      const { view: page, known } = await freshTab('1a-1', 'https://victim.example.com/');
+      clickOn(page.webContents); // fresh real input, no CDP records
+      const crossUrl = 'https://cross-domain-unlisted.example.net/offer';
+      page.webContents.__openHandler({ url: crossUrl, disposition: 'foreground-tab' });
+      await settle();
+      const inspector = findInspector(known);
+      assert.ok(inspector, 'the link-shaped open went through hidden verification');
+      assert.ok(!openPublished(crossUrl), 'the cross-domain link-shaped open was not published at once');
+      // The inspector commits to the cross-domain destination: the scripted
+      // cross-origin check must block it even though viaLinkClick is true.
+      inspector.webContents.__url = crossUrl;
+      inspector.webContents.emit('did-commit-navigation');
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.ok(!openPublished(crossUrl), 'the cross-domain viaLinkClick open was not published');
+      assert.ok(calls.sends.some(s => s.channel === 'core:popup-blocked'), 'the cross-origin block was logged');
+    } finally {
+      await closeTabs('1a-1');
+    }
+  });
+
+  await t.test('1B: a Mac two-finger click (contextMenu) on a link opens the dialog without CDP', async () => {
+    // Regression for fd19f10: a two-finger trackpad click generates a SINGLE
+    // contextmenu event, not two mouseDowns. With CDP down the in-page link
+    // script is not running, so the contextmenu would go unhandled and the
+    // dialog would never open. The CDP-independent before-mouse-event
+    // fallback resolves the anchor under the cursor and serves the dialog.
+    cdpStub.pageStateEnabled = false;
+    cdpStub.attachEnabled = false;
+    const { view: page } = await freshTab('1b-1', 'https://example.com/page');
+    try {
+      const wc = page.webContents;
+      const origEval = wc.executeJavaScript;
+      wc.executeJavaScript = async (expr) => {
+        if (typeof expr === 'string' && expr.includes('elementFromPoint')) return 'https://example.com/target';
+        return origEval.call(wc, expr);
+      };
+      const dialogsBefore = BrowserWindowStub.windows.filter(w => w.__dialog).length;
+      // A single contextmenu event (Mac two-finger click) on the link.
+      wc.emit('before-mouse-event', {}, { type: 'contextMenu', x: 120, y: 120 });
+      await new Promise(resolve => setTimeout(resolve, 100)); // resolveDoubleClickedAnchor is async
+      const dialogs = BrowserWindowStub.windows.filter(w => w.__dialog);
+      assert.equal(dialogs.length, dialogsBefore + 1, 'the two-finger click served the link-options dialog');
+      assert.equal(dialogs.at(-1).__shown, true, 'the dialog is shown');
+      dialogs.forEach(w => { if (!w.__destroyed) w.close(); });
+      wc.executeJavaScript = origEval;
+    } finally {
+      await closeTabs('1b-1');
+      for (const w of BrowserWindowStub.windows.filter(w => w.__dialog)) if (!w.__destroyed) w.close();
+    }
+  });
+
   await t.test('dialog startup grace: an immediate blur does not self-close the dialog', async () => {
     // The field regression: on real machines the show/focus hand-off
     // bounced — the always-on-top frameless dialog blurred within
