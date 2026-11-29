@@ -1460,7 +1460,13 @@ function wireBrowsingContents(contents, id, opts = {}) {
     releaseGate(contents.id, id, 'title'); // a parsed title proves the document exists
   });
   contents.on('did-navigate', () => onTitle(contents.getTitle() || safeHost(contents.getURL() || 'https://example.com')));
-  contents.on('did-navigate-in-page', () => onTitle(contents.getTitle() || safeHost(contents.getURL() || 'https://example.com')));
+  contents.on('did-navigate-in-page', () => {
+    onTitle(contents.getTitle() || safeHost(contents.getURL() || 'https://example.com'));
+    // SPA / client-side route change: the URL changed without a new document
+    // commit. Adopt it as the baseline so a later re-focus does not compare
+    // against a stale pre-SPA target and reload the tab from scratch.
+    lastRequested.set(contents.id, contents.getURL());
+  });
   contents.on('did-finish-load', () => {
     onTitle(contents.getTitle() || safeHost(contents.getURL() || 'https://example.com'));
     issueHidden.delete(id); // a finished load has no blocked/failed state

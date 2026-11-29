@@ -259,6 +259,14 @@ class MainActivity : Activity() {
                 // pointer).
                 handler.postDelayed({ refreshScrollProbe() }, 300)
                 handler.postDelayed({ refreshScrollProbe() }, 1500)
+                // Give the page (not the toolbar) keyboard focus so the pointer
+                // is active immediately: a consent/policies box needs the D-pad
+                // to reach and click it, and pointerActive() is gated on the
+                // toolbar NOT having focus. Without this the user has to press
+                // Down once to move focus off the toolbar before the pointer
+                // moves — the "consent box click does nothing" report.
+                webView.requestFocus()
+                updatePointerVisibility()
             }
 
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
