@@ -2396,6 +2396,11 @@ function createWindow() {
     // state immediately so the fullscreen button never lags the window.
     lastFullscreenPayload = null;
     syncFullscreenState();
+    // Sync the chrome visibility too: if the media entered fullscreen (or
+    // the idle timer already hid the header) before the renderer subscribed
+    // to core:chrome-visibility, the hide event was lost and the header
+    // would stay visible forever. One snapshot on show fixes the race.
+    send('core:chrome-visibility', fsCtl.chromeVisible);
   });
   win.webContents.on('did-finish-load', measureChromeHeight);
   win.loadFile(path.join(__dirname, '../renderer/index.html'));
