@@ -825,13 +825,37 @@ class MainActivity : Activity() {
         webView.requestFocus()
         val (x, y) = toLocal(target, pointerX, pointerY)
         val downTime = SystemClock.uptimeMillis()
-        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-        down.source = InputDevice.SOURCE_TOUCHSCREEN
+        // Build a proper multi-pointer MotionEvent with PointerProperties
+        // (TOOL_TYPE_FINGER) and PointerCoords. The previous
+        // MotionEvent.obtain(..., x, y, 0) created a bare event without
+        // pointer properties, which cross-origin iframe widgets
+        // (YouTube/Google consent boxes) silently drop — their JS never
+        // sees the gesture and ACCEPT/REJECT buttons never fire.
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = 1f
+            size = 1f
+        })
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, 1, props, coords, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
         target.dispatchTouchEvent(down)
         down.recycle()
         handler.postDelayed({
-            val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y, 0)
-            up.source = InputDevice.SOURCE_TOUCHSCREEN
+            val propsUp = arrayOf(MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            })
+            val coordsUp = arrayOf(MotionEvent.PointerCoords().apply {
+                this.x = x
+                this.y = y
+                pressure = 0f
+                size = 1f
+            })
+            val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, 1, propsUp, coordsUp, 0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0)
             target.dispatchTouchEvent(up)
             up.recycle()
         }, 55)
@@ -846,9 +870,28 @@ class MainActivity : Activity() {
         // (the 400 ms probe below tells us whether a dialog appeared).
         handler.postDelayed({
             val (lx, ly) = toLocal(webView, pointerX, pointerY)
+            // Use elementsFromPoint to find ALL elements at the pointer
+            // position (top-most first). elementFromPoint returns the
+            // iframe element itself when the click target is inside a
+            // cross-origin iframe — clicking the iframe does nothing.
+            // Walk the stack: skip non-clickable elements (div wrappers,
+            // shadow hosts) and click the first button/a/input/label
+            // found. If only an iframe is present, dispatch a click on
+            // the iframe element itself (some frameworks bubble it
+            // inside) and also try posting a message to the iframe.
             webView.evaluateJavascript(
-                "(function(){var el=document.elementFromPoint(${lx},${ly});" +
-                    "if(el){el.click();return 'clicked';}return 'none';})()",
+                "(function(){" +
+                    "var els=document.elementsFromPoint(${lx},${ly});" +
+                    "for(var i=0;i<els.length;i++){" +
+                    "var el=els[i];" +
+                    "if(el.tagName==='IFRAME'){try{el.click();}catch(e){}continue;}" +
+                    "if(el.tagName==='BUTTON'||el.tagName==='A'||el.tagName==='INPUT'||el.tagName==='LABEL'){" +
+                    "el.click();return 'clicked:'+el.tagName;" +
+                    "}" +
+                    "}" +
+                    "var top=document.elementFromPoint(${lx},${ly});" +
+                    "if(top){top.click();return 'clicked-top';}" +
+                    "return 'none';})()",
                 null
             )
         }, 120)

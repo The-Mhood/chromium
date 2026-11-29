@@ -344,10 +344,22 @@ fsCtl.onEffect(effect => {
     // themselves must survive the media session.
     if (effect.on) {
       mediaMaximized = !win.isMaximized();
-      if (!win.isMaximized()) win.maximize();
+      // On Windows, maximize() does not hide the taskbar — media
+      // fullscreen must use native fullscreen to truly cover the
+      // screen. On macOS/Linux, maximize() is sufficient (the
+      // taskbar/dock is auto-hidden in fullscreen there).
+      if (process.platform === 'win32') {
+        if (!win.isFullScreen()) win.setFullScreen(true);
+      } else if (!win.isMaximized()) {
+        win.maximize();
+      }
     } else if (mediaMaximized) {
       mediaMaximized = false;
-      if (win.isMaximized() && !win.isFullScreen()) win.unmaximize();
+      if (process.platform === 'win32') {
+        if (win.isFullScreen()) win.setFullScreen(false);
+      } else if (win.isMaximized() && !win.isFullScreen()) {
+        win.unmaximize();
+      }
     }
     settleLayout();
   }
@@ -407,7 +419,8 @@ function armFullscreenReassert() {
       }
       if (wantsMediaMax && !win.isFullScreen() && !win.isMaximized()) {
         console.warn('[fullscreen] window left media-maximize mid-session; re-asserting');
-        win.maximize();
+        if (process.platform === 'win32') win.setFullScreen(true);
+        else win.maximize();
       }
     } catch { /* window mid-transition — retry next tick */ }
   }, FULLSCREEN_REASSERT_MS);
@@ -991,6 +1004,26 @@ function startCommitVerification({ url, sourceUrl, viaLinkClick = false }) {
     record.committed = true;
     const finalUrl = contents.getURL();
     const hit = engine.matchMainFrame(finalUrl, sourceUrl);
+    // CROSS-ORIGIN SCRIPTTED REDIRECT: a scripted open that commits to a
+    // different registrable domain than the source page is the canonical
+    // ad-redirect pattern. The open may have passed classifyWindowOpen on
+    // fresh-input evidence (the ad fires inside the user's click handler),
+    // but the committed destination jumping domains proves it is not the
+    // user's own link. Link clicks are exempt — their destination IS the
+    // link's href, and the user chose it.
+    if (!record.viaLinkClick) {
+      try {
+        const srcDomain = getRegistrableDomain(sourceUrl);
+        const dstDomain = getRegistrableDomain(finalUrl);
+        if (srcDomain && dstDomain && srcDomain !== dstDomain) {
+          logPopup({ source: safeHost(sourceUrl), url: finalUrl, disposition: 'verify', decision: 'deny', reason: 'cross-origin-scripted', created: false, stage: 'commit' });
+          recordBlocked('Pop-up', finalUrl, sourceUrl);
+          noticePopupBlocked(finalUrl, sourceUrl, 'cross-origin-scripted');
+          resolveInspector(contents, { block: true, type: 'Pop-up', reason: 'cross-origin-scripted', url: finalUrl });
+          return;
+        }
+      } catch { /* domain extraction failed; fall through to normal checks */ }
+    }
     const verdict = committedNavigationVerdict({
       intendedUrl: record.url,
       openerUrl: record.sourceUrl,
@@ -1224,7 +1257,7 @@ function wireBrowsingContents(contents, id, opts = {}) {
     // screen or about to show a blocked/failed card. Re-apply the layout so
     // the view and the card agree — without it a finished load can leave
     // the tab on a stale frame (glitch) or stuck on the loading card (hang).
-    issueHidden.delete(id);
+// issueHidden is cleared by did-navigate (new document committed) or did-finish-load
     if (onLayout) applyLayout();
   });
   contents.on('did-navigate', () => {
@@ -1269,7 +1302,7 @@ function wireBrowsingContents(contents, id, opts = {}) {
       if (lastMouseDown &&
           nowMs - lastMouseDown.at < LINK_SECOND_CLICK_MS &&
           Math.abs(input.x - lastMouseDown.x) <= 12 && Math.abs(input.y - lastMouseDown.y) <= 12 &&
-          contents.getURL() === lastMouseDown.url) {
+          true) { // URL may have changed if CDP was down and the first click navigated
         lastMouseDown = null;
         resolveDoubleClickedAnchor(contents, input.x, input.y).then(href => {
           // Re-check at resolve time: the in-page route may have delivered
@@ -2198,7 +2231,7 @@ function registerIPC() {
     if (action === 'back' && contents.navigationHistory.canGoBack()) contents.navigationHistory.goBack();
     if (action === 'forward' && contents.navigationHistory.canGoForward()) contents.navigationHistory.goForward();
     if (action === 'reload') {
-      issueHidden.delete(id); // a retry dismisses the blocked/failed card (the view stays hidden until the retry commits)
+issueHidden.add(id); // hold the view back during reload; did-navigate clears it when the new document commits
       recoverFrozenRenderer(contents); // the frozen tab's "Reload page": a plain reload() would queue behind the dead JS
       navigationLocks.set(contents.id, { url: contents.getURL(), at: Date.now() });
       lastRequested.set(contents.id, contents.getURL());

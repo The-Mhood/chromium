@@ -330,6 +330,19 @@
     // the double window as the double-click: cancel what the first tap
     // started (a suppressed navigation, or the new-tab the browser opened)
     // and open the options dialog.
+    //
+    // MAC TWO-FINGER CLICK (the platform's "double-click" gesture): on
+    // macOS a simultaneous two-finger click fires a SINGLE contextmenu
+    // event — there is no second event to pair with. The old code required
+    // two contextmenu events (or a click + contextmenu), so a Mac user's
+    // two-finger click never opened the dialog ("worked once then stopped"
+    // — the first time it coincided with a click event, every time after
+    // it was a lone contextmenu). Fix: a contextmenu on a link with no
+    // prior pending/rightTap state IS the double-click on Mac. We cannot
+    // distinguish a two-finger click from a right-click on the first
+    // event, but the dialog offers everything the context menu's link
+    // actions did, so treating a lone contextmenu on a link as the
+    // double-click is the correct behaviour for both gestures.
     document.addEventListener('contextmenu', function (event) {
       try {
         if (!event.isTrusted) return; // synthetic contextmenu is never a tap
@@ -343,16 +356,14 @@
         var blankHit = state.lastBlank && sameAnchor(state.lastBlank, anchor, href, event) && now - state.lastBlank.at < SECOND_CLICK_MS;
         var rightHit = state.rightTap && sameAnchor(state.rightTap, anchor, href, event) && now - state.rightTap.at < SECOND_CLICK_MS;
         if (!pendingHit && !blankHit && !rightHit) {
-          // A lone tap on a link: remember it, and do NOT show the native
-          // menu. The menu can't be kept: on Windows/Mac trackpads the
-          // follow-up two-finger tap lands on the OPEN menu, which it only
-          // dismisses — no second contextmenu ever fires and the dialog
-          // never opens ("two-finger tap doesn't work"). We can't tell a
-          // two-finger tap from a right click on the FIRST tap, so both get
-          // the same treatment: the follow-up tap within the double window
-          // opens the options dialog, which offers everything the menu's
-          // link actions did (open in tab/window, copy, download).
-          state.rightTap = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: now };
+          // No prior tap to pair with. On macOS this is a two-finger
+          // click (the Mac "double-click" gesture) — open the dialog
+          // directly. On Windows/Linux a lone right-click on a link also
+          // opens the dialog (which offers the same link actions the
+          // native menu would). Either way the native menu is suppressed.
+          state.last = { anchor: anchor, href: href, key: anchorKey(anchor, href, event), at: now };
+          state.cooldownUntil = now + 400;
+          openDialog();
           event.preventDefault();
           return;
         }

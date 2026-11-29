@@ -108,7 +108,13 @@ function makePage({ target = '', download = false, href = 'https://site.example/
   }
   const ccMessages = () =>
     messages.filter((m) => typeof m === 'string' && m.startsWith(MAGIC))
-      .map((m) => JSON.parse(m.slice(MAGIC.length)));
+      .map((m) => {
+        const rest = m.slice(MAGIC.length);
+        // The script emits MAGIC + TOKEN + ' ' + JSON. The token is a
+        // placeholder in the test environment (__CC_LINK_TOKEN__).
+        const sp = rest.indexOf(' ');
+        return JSON.parse(sp >= 0 ? rest.slice(sp + 1) : rest);
+      });
 
   return { clock, anchor, location, fire, ccMessages };
 }
@@ -202,46 +208,44 @@ test('a target=_blank click opens immediately (never suppressed); the second cli
   assert.equal(page.location.href, 'https://site.example/home', 'the source page did not navigate');
 });
 
-test('trackpad two-finger tap, twice: the first tap no longer opens the native menu; the second opens the dialog', () => {
-  // Two-finger taps arrive as contextmenu, not click. The field failure on
-  // Windows/Mac: the FIRST tap opened the native context menu, and the
-  // follow-up tap only dismissed that menu — no second contextmenu ever
-  // fired, so the dialog never opened. The first tap must therefore be
-  // suppressed too, so the second tap reaches the page.
+test('trackpad two-finger tap on a link opens the dialog directly (Mac double-click gesture)', () => {
+  // Two-finger taps arrive as contextmenu. On macOS a simultaneous
+  // two-finger click fires a SINGLE contextmenu event — there is no
+  // second event to pair with. The dialog must open on that single
+  // event (the Mac "double-click" gesture). The native menu is suppressed.
   const page = makePage();
   const first = page.fire('contextmenu');
-  assert.equal(first.defaultPrevented, true, 'the native menu is suppressed on the first tap over a link');
-  assert.equal(page.ccMessages().length, 0, 'one tap alone opens nothing');
-  page.clock.advance(300);
-  const second = page.fire('contextmenu');
-  assert.equal(second.defaultPrevented, true, 'the second tap suppresses the menu too');
+  assert.equal(first.defaultPrevented, true, 'the native menu is suppressed');
   const dialogs = page.ccMessages().filter((m) => m.t === 'dialog');
-  assert.equal(dialogs.length, 1, 'the two-finger double opened the dialog');
+  assert.equal(dialogs.length, 1, 'a single two-finger tap opens the dialog');
   assert.equal(dialogs[0].url, 'https://site.example/article');
   page.clock.advance(5000);
   page.clock.flush();
   assert.equal(page.location.href, 'https://site.example/home', 'no navigation');
 });
 
-test('two-finger tap then a plain click (the other mixed order) also opens the dialog', () => {
+test('a second contextmenu within the cooldown is ignored', () => {
+  // After the dialog opens, the 400 ms cooldown prevents a second
+  // contextmenu from re-opening it.
   const page = makePage();
   page.fire('contextmenu');
-  page.clock.advance(300);
-  const click = page.fire('click');
-  assert.equal(click.defaultPrevented, true, 'the click after the tap is the double, not a navigation');
-  assert.equal(page.ccMessages().filter((m) => m.t === 'dialog').length, 1, 'the dialog opened');
-  page.clock.advance(5000);
-  page.clock.flush();
-  assert.equal(page.location.href, 'https://site.example/home', 'no navigation');
+  assert.equal(page.ccMessages().filter((m) => m.t === 'dialog').length, 1, 'first tap opens the dialog');
+  page.clock.advance(200);
+  page.fire('contextmenu');
+  assert.equal(page.ccMessages().filter((m) => m.t === 'dialog').length, 1, 'cooldown suppresses the second');
 });
 
 test('a tap older than the double window does not combine with a later click', () => {
+  // A contextmenu that opens the dialog sets a cooldown. After the
+  // cooldown expires, a fresh click is a normal single click (deferred
+  // commit), not a double — the stale contextmenu does not pair with it.
   const page = makePage();
   page.fire('contextmenu');
-  page.clock.advance(1600); // past the 1500 ms window
+  assert.equal(page.ccMessages().filter((m) => m.t === 'dialog').length, 1, 'the tap opened the dialog');
+  page.clock.advance(500); // past the 400 ms cooldown
   const click = page.fire('click');
   assert.equal(click.defaultPrevented, true, 'a fresh click is still held for ITS own double window');
-  assert.equal(page.ccMessages().filter((m) => m.t === 'dialog').length, 0, 'the stale tap was ignored');
+  assert.equal(page.ccMessages().filter((m) => m.t === 'dialog').length, 1, 'no second dialog from the stale tap');
   page.clock.advance(600);
   page.clock.flush();
   assert.equal(page.location.href, 'https://site.example/article', 'the fresh click committed');
