@@ -58,7 +58,17 @@ export interface Release {
   name: string;
   file: string;
   size: string;
-  sha256: string;
+  // sha256 is present when the manifest is auto-generated at release time
+  // (the workflow computes it from the built asset). It is optional so a
+  // hand-written manifest still validates; the checksum is shown only when
+  // available, and SHA256SUMS.txt is always offered as the authoritative sum.
+  sha256?: string;
+  // Permanent GitHub Release asset URL. When present the Downloads page
+  // links DIRECTLY to the published release asset (stable, never expires)
+  // instead of a local /download/<file> path that may not be served.
+  url?: string;
+  // Release tag the asset belongs to (e.g. "v1.0.30"), for display.
+  tag?: string;
 }
 
 export interface EngineGroupStatus {

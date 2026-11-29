@@ -258,6 +258,35 @@ jobs:
           status=$?
           cat release.log
           exit $status
+      # Auto-maintain the download manifest: compute the real SHA-256 and
+      # byte size of each per-platform asset, build the permanent GitHub
+      # Release asset URL, and commit public/download/manifest.json to the
+      # default branch. The Downloads page then links DIRECTLY to the
+      # published release assets (stable, never expire) instead of local
+      # /download/<file> paths that may not be served.
+      - name: Generate and commit the download manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Flatten the per-platform artifacts the manifest covers into one
+          # directory for the generator.
+          mkdir -p release-assets
+          cp artifacts/ChromiumCore-win32-x64/ChromiumCore-1.0.0-win32-x64.exe release-assets/
+          cp artifacts/ChromiumCore-darwin-arm64/ChromiumCore-1.0.0-darwin-arm64.zip release-assets/
+          cp artifacts/ChromiumCore-darwin-x64/ChromiumCore-1.0.0-darwin-x64.zip release-assets/
+          cp artifacts/ChromiumCore-android-tv/ChromiumCore-1.0.0-android-universal.apk release-assets/
+          cp artifacts/ChromiumCore-android-tv-app/ChromiumCore-1.0.0-android-tv-app.zip release-assets/
+          node scripts/generate-manifest.mjs "$GITHUB_REF_NAME" release-assets public/download/manifest.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/download/manifest.json
+          if git diff --cached --quiet; then
+            echo "Download manifest already up to date for $GITHUB_REF_NAME."
+          else
+            git commit -m "chore(release): update download manifest for $GITHUB_REF_NAME"
+            git push origin HEAD:main
+            echo "Committed updated download manifest to main."
+          fi
       # Job logs are not always downloadable from every environment, so a
       # failed publish throws its full log as an error annotation.
       - if: failure()

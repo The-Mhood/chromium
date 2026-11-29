@@ -17,7 +17,7 @@ import {
 import { useEffect, useState } from "react";
 import { Modal, PageHeading } from "../components/ui";
 import { useBrowser } from "../store/browser";
-import { archiveExists, downloadUrl, isRelease } from "../lib/downloads";
+import { archiveExists, downloadUrl, isRelease, releaseExists, releaseUrl } from "../lib/downloads";
 import type { Release } from "../types";
 
 type PlatformId = Release["platform"];
@@ -159,6 +159,7 @@ const REMOTE_KEYS: [string, string][] = [
 export function Downloads() {
   const { notify } = useBrowser();
   const [releases, setReleases] = useState<Release[]>([]);
+  const [manifestVersion, setManifestVersion] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [macArch, setMacArch] = useState("arm64");
   const [checksum, setChecksum] = useState<Release | null>(null);
@@ -184,16 +185,19 @@ export function Downloads() {
         const verifiedReleases: Release[] = Array.isArray(data.releases)
           ? data.releases.filter(isRelease)
           : [];
-        const files = [
-          ...verifiedReleases.map((release) => release.file),
-          ...(data.source === "chromiumcore-source.zip" ? [data.source] : []),
-        ];
-        const checks = await Promise.all(
-          files.map(async (file) => ({
-            file,
-            exists: await archiveExists(file, controller.signal),
+        // Per-release existence: a permanent GitHub Release asset is assumed
+        // present (releaseExists short-circuits); a local /download/<file> is
+        // probed with a HEAD request. The source ZIP is checked separately.
+        const releaseChecks = await Promise.all(
+          verifiedReleases.map(async (release) => ({
+            file: release.file,
+            exists: await releaseExists(release, controller.signal),
           })),
         );
+        const sourceChecks = data.source === "chromiumcore-source.zip"
+          ? [{ file: data.source, exists: await archiveExists(data.source, controller.signal) }]
+          : [];
+        const checks = [...releaseChecks, ...sourceChecks];
         if (controller.signal.aborted) return;
         const available = new Set(
           checks.filter((check) => check.exists).map((check) => check.file),
@@ -201,6 +205,7 @@ export function Downloads() {
         setReleases(verifiedReleases);
         setAvailableFiles(available);
         setSourceAvailable(available.has("chromiumcore-source.zip"));
+        setManifestVersion(typeof data.version === "string" ? data.version : null);
         if (!verifiedReleases.length || checks.some((check) => !check.exists)) {
           setDownloadError(
             "Some download files are missing from this server. Only archives that are actually available can be downloaded.",
@@ -224,7 +229,7 @@ export function Downloads() {
   const download = async (release: Release) => {
     setRequesting(release.file);
     try {
-      if (!(await archiveExists(release.file))) {
+      if (!(await releaseExists(release))) {
         setAvailableFiles(
           (current) => new Set([...current].filter((file) => file !== release.file)),
         );
@@ -235,7 +240,7 @@ export function Downloads() {
         return;
       }
       const anchor = document.createElement("a");
-      anchor.href = downloadUrl(release.file);
+      anchor.href = releaseUrl(release);
       anchor.download = release.file;
       document.body.appendChild(anchor);
       anchor.click();
@@ -255,7 +260,7 @@ export function Downloads() {
       >
         <span className="release-label">
           <span className="status-dot" />
-          Version 1.0.0 <span>Desktop and TV preview</span>
+          Version {manifestVersion || "1.0.0"} <span>Desktop and TV preview</span>
         </span>
       </PageHeading>
       <div className="download-intro">
@@ -503,36 +508,45 @@ export function Downloads() {
           description={`Compare this SHA-256 checksum with your downloaded ${checksum.name} file.`}
           onClose={() => setChecksum(null)}
         >
-          <code className="checksum-code">{checksum.sha256}</code>
-          <p className="checksum-help">
-            Windows: Get-FileHash filename -Algorithm SHA256
-            <br />
-            macOS: shasum -a 256 filename
-            <br />
-            Linux or Android TV tools: sha256sum filename
-          </p>
-          <div className="modal-actions">
-            <button
-              className="button button-white"
-              onClick={() => setChecksum(null)}
-            >
-              Close
-            </button>
-            <button
-              className="button button-primary"
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(checksum.sha256);
-                  notify("Checksum copied to your clipboard.");
-                } catch {
-                  notify("Select and copy the checksum shown above.", "info");
-                }
-              }}
-            >
-              <Copy size={14} />
-              Copy checksum
-            </button>
-          </div>
+          {checksum.sha256 ? (
+            <>
+              <code className="checksum-code">{checksum.sha256}</code>
+              <div className="modal-actions">
+                <button
+                  className="button button-white"
+                  onClick={() => setChecksum(null)}
+                >
+                  Close
+                </button>
+                <button
+                  className="button button-primary"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(checksum.sha256 || "");
+                      notify("Checksum copied to your clipboard.");
+                    } catch {
+                      notify("Select and copy the checksum shown above.", "info");
+                    }
+                  }}
+                >
+                  <Copy size={14} />
+                  Copy checksum
+                </button>
+              </div>
+            </>
+          ) : (
+            <p className="checksum-help">
+              The authoritative SHA-256 sums for every release asset are published in
+              <code> SHA256SUMS.txt</code> attached to the release. Download it alongside
+              the binary and verify with:
+              <br />
+              Windows: Get-FileHash filename -Algorithm SHA256
+              <br />
+              macOS: shasum -a 256 filename
+              <br />
+              Linux or Android TV tools: sha256sum filename
+            </p>
+          )}
         </Modal>
       )}
       {instructions && guide && (
