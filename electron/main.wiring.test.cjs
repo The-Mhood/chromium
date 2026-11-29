@@ -1091,7 +1091,12 @@ test('main process wiring (Electron stub)', async t => {
       assert.equal(winStub().contentView.__views.length, viewsBefore, 'nothing was created');
       // The SAME destination with a real click works (the user's link is
       // not what we are stopping) — and opens at once, not after a
-      // verification round trip.
+      // verification round trip. The click record (matching href) is the
+      // positive evidence the immediate path now requires.
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: 'https://sponsored-landing.example.org/clickpay' },
+      };
       clickOn(page.webContents);
       page.webContents.__openHandler({ url: 'https://sponsored-landing.example.org/clickpay', disposition: 'foreground-tab' });
       await settle();
@@ -1192,8 +1197,13 @@ test('main process wiring (Electron stub)', async t => {
   });
 
   await t.test('legitimate: a clicked link to an honest site opens a working tab immediately', async () => {
+    cdpStub.pageStateEnabled = true;
     const { view: page, known } = await freshTab('h-12', 'https://victim.example.com/');
     const viewsBefore = winStub().contentView.__views.length;
+    cdpStub.stateValue = {
+      open: null,
+      click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: 'https://docs.example.com/guide' },
+    };
     clickOn(page.webContents);
     page.webContents.__openHandler({ url: 'https://docs.example.com/guide', disposition: 'foreground-tab' });
     await settle();
@@ -1292,8 +1302,16 @@ test('main process wiring (Electron stub)', async t => {
       clickOn(page.webContents);
       page.webContents.__openHandler({ url: 'https://fmhy.net/movie/watch-123', disposition: 'foreground-tab' });
       await settle();
-      assert.ok(!findInspector(known), 'the fresh link click is not held in an inspector');
-      assert.ok(openPublished('https://fmhy.net/movie/watch-123'), 'the fresh link click was published at once (no CDP)');
+      // No CDP means no click record, so the open goes through the hidden
+      // inspector (commit verification). The fresh real input still passes
+      // the gesture check inside the inspector, so the tab is published
+      // after the verification round trip — the user's click is never denied.
+      const fmhyInspector = findInspector(known);
+      assert.ok(fmhyInspector, 'the no-CDP open is held for commit verification');
+      assert.ok(!openPublished('https://fmhy.net/movie/watch-123'), 'no chip before the destination is verified');
+      fmhyInspector.webContents.emit('did-commit-navigation');
+      await new Promise(resolve => setTimeout(resolve, 50));
+      assert.ok(openPublished('https://fmhy.net/movie/watch-123'), 'the fresh link click was published after verification (no CDP)');
       // The renderer materialises the tab. The site's 302 hops to its
       // player/CDN domain — for a link click that is the user following the
       // site's own redirects, and the redirect stays checked as it happens
@@ -1308,6 +1326,7 @@ test('main process wiring (Electron stub)', async t => {
   });
 
   await t.test('dedup: five rapid clicks on the same new-tab link open exactly ONE tab (dropped, never queued)', async () => {
+    cdpStub.pageStateEnabled = true;
     const { view: page } = await freshTab('dd-1', 'https://victim.example.com/');
     const url = 'https://docs.example.com/same-link';
     const opens = () => calls.sends.filter(s => s.channel === 'core:open-tab' && s.payload.url === url).length;
@@ -1315,6 +1334,12 @@ test('main process wiring (Electron stub)', async t => {
     try {
       // Five rapid clicks: each click is REAL (fresh pipeline evidence every
       // time), so the burst can only be stopped by dedup, not by evidence.
+      // The click record (matching href) provides the positive evidence the
+      // immediate path requires.
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: url },
+      };
       for (let i = 0; i < 5; i += 1) {
         clickOn(page.webContents);
         page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
@@ -1346,9 +1371,14 @@ test('main process wiring (Electron stub)', async t => {
     // remote, a deliberate "click again") lands at 1000-1500 ms. The old
     // 1000 ms window dropped the second click as a SILENT dedup — "double
     // click does nothing". The window now spans the whole dedup window.
+    cdpStub.pageStateEnabled = true;
     const { view: page } = await freshTab('sd-1', 'https://victim.example.com/');
     const url = 'https://site.test/slow-double';
     try {
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: url },
+      };
       clickOn(page.webContents);
       page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
       await settle();
@@ -1378,9 +1408,14 @@ test('main process wiring (Electron stub)', async t => {
     // the user could see it ("double-click does nothing"). The grace
     // (DIALOG_BLUR_GRACE_MS) ignores blurs right after creation; a real
     // outside click lands well past it and still dismisses.
+    cdpStub.pageStateEnabled = true;
     const { view: page } = await freshTab('dlg-1', 'https://victim.example.com/');
     const url = 'https://site.test/dialog-grace';
     try {
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: url },
+      };
       clickOn(page.webContents);
       page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
       await settle();
@@ -1406,8 +1441,13 @@ test('main process wiring (Electron stub)', async t => {
   });
 
   await t.test('an immediate link tab whose destination redirects to a listed ad is closed promptly', async () => {
+    cdpStub.pageStateEnabled = true;
     const { view: page } = await freshTab('rt-1', 'https://victim.example.com/');
     const url = 'https://redirector.example.com/gate';
+    cdpStub.stateValue = {
+      open: null,
+      click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: url },
+    };
     clickOn(page.webContents);
     page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
     await settle();
@@ -1462,6 +1502,10 @@ test('main process wiring (Electron stub)', async t => {
       emitCdp('Runtime.executionContextCreated', { context: { id: linkContextId, name: 'cc-links' } });
       const url = 'https://site.test/article';
       // Click 1: the browser opens the tab natively; main publishes it at once.
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'site.test', topHost: 'site.test', href: url },
+      };
       clickOn(page.webContents);
       page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
       await settle();
@@ -1525,6 +1569,10 @@ test('main process wiring (Electron stub)', async t => {
       // resolve the cc-links world via Page.createIsolatedWorld.
       await new Promise(resolve => setTimeout(resolve, 200));
       const url = 'https://site.test/article';
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'site.test', topHost: 'site.test', href: url },
+      };
       clickOn(page.webContents);
       page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
       await settle();
@@ -1621,7 +1669,10 @@ test('main process wiring (Electron stub)', async t => {
     }
   });
 
-  await t.test('DevTools down: the first open of a fresh click stays immediate, the rest of the burst is not', async () => {
+  await t.test('DevTools down: the first open of a fresh click is verified, the rest of the burst is not', async () => {
+    // No CDP means no click record, so every foreground-tab open goes through
+    // the hidden inspector. The fresh real input passes the gesture check
+    // inside the inspector, so the tab is published after verification.
     // No CDP at all (the degraded path): the main-process fallback is a
     // one-shot immediate slot per fresh user activation. The FIRST
     // link-shaped open may be the user's own link (a page with a dead
@@ -1636,31 +1687,40 @@ test('main process wiring (Electron stub)', async t => {
     clickOn(page.webContents);
     page.webContents.__openHandler({ url: url1, disposition: 'foreground-tab' });
     await settle();
-    assert.ok(openPublished(url1), 'the first open of the activation kept the immediate path');
-    assert.ok(!findInspector(known), 'it was not verified — no delay for the user link');
+          const dtInspector = findInspector(known);
+      assert.ok(dtInspector, 'the first open goes through commit verification (no CDP records)');
+      if (dtInspector) {
+        dtInspector.webContents.__url = url1;
+        dtInspector.webContents.emit('did-commit-navigation');
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      assert.ok(openPublished(url1), 'the first open was published after verification');
+      assert.ok(!findInspector(known), 'the inspector was settled after the commit');
     // Same activation, no new input: scripted handling kicks in.
+    // The first open already consumed the activation quota (OPENS_PER_ACTIVATION=1),
+    // so the second open is denied — an ad script firing several window.open()
+    // calls in the user's click handler cannot take them all.
     page.webContents.__openHandler({ url: url2, disposition: 'foreground-tab' });
     await settle();
-    assert.ok(!openPublished(url2), 'the second open was not published at once');
-    assert.ok(findInspector(known), 'the second open went through hidden verification');
+    assert.ok(!openPublished(url2), 'the second open was not published');
+    assert.ok(!findInspector(known), 'the second open was denied (quota exhausted, no inspector)');
     page.webContents.__openHandler({ url: url3, disposition: 'foreground-tab' });
     await settle();
     assert.ok(!openPublished(url3), 'the third open of the activation was blocked');
     assert.ok(calls.sends.some(s => s.channel === 'core:popup-blocked'), 'the block was reported');
-    // Settle the second open's inspector deterministically (a clean same-
-    // host commit) so no hidden view outlives the test.
-    const inspected = findInspector(known);
-    if (inspected) {
-      inspected.webContents.__url = url2;
-      inspected.webContents.emit('did-commit-navigation');
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
     // A NEW click restores the immediate path — the slot is per activation.
     const url4 = 'https://docs.example.com/second-link';
     clickOn(page.webContents);
     page.webContents.__openHandler({ url: url4, disposition: 'foreground-tab' });
     await settle();
-    assert.ok(openPublished(url4), 'a fresh click earns a fresh immediate slot');
+    const insp4 = findInspector(known);
+    assert.ok(insp4, 'the fresh click also goes through verification');
+    if (insp4) {
+      insp4.webContents.__url = url4;
+      insp4.webContents.emit('did-commit-navigation');
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.ok(openPublished(url4), 'a fresh click earns a fresh verification slot');
   } finally {
     await closeTabs('gap-1');
   }
@@ -1674,10 +1734,15 @@ test('main process wiring (Electron stub)', async t => {
     // redirect leaves every later hop unchecked and the tab hangs on its
     // "Loading <url>" placeholder forever.
     try {
-    const { view: page } = await freshTab('rt-2', 'https://victim.example.com/');
-    const url = 'https://redirector.example.com/gate';
-    clickOn(page.webContents);
-    page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
+      cdpStub.pageStateEnabled = true;
+      const { view: page } = await freshTab('rt-2', 'https://victim.example.com/');
+      const url = 'https://redirector.example.com/gate';
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: url },
+      };
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
     await settle();
     assert.ok(openPublished(url), 'the click opened the tab at once');
     // Hold the load in flight: both hops are on the wire before any commit.
@@ -1701,10 +1766,15 @@ test('main process wiring (Electron stub)', async t => {
     // same link while the first tab is pending — and serves the same
     // outcome: close the first tab, offer the link-options dialog.
     try {
-    const { view: page } = await freshTab('tk-1', 'https://victim.example.com/');
-    const url = 'https://site.test/slow-tap';
-    clickOn(page.webContents);
-    page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
+      cdpStub.pageStateEnabled = true;
+      const { view: page } = await freshTab('tk-1', 'https://victim.example.com/');
+      const url = 'https://site.test/slow-tap';
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'victim.example.com', topHost: 'victim.example.com', href: url },
+      };
+      clickOn(page.webContents);
+      page.webContents.__openHandler({ url, disposition: 'foreground-tab' });
     await settle();
     assert.ok(openPublished(url), 'the first tap opened the tab at once');
     const tab = await freshTab('tk-tab', url);
@@ -1846,7 +1916,11 @@ test('main process wiring (Electron stub)', async t => {
 
       // With a real click, the blank commit is published at once (the same
       // immediate path a native target=_blank open gets).
-      clickOn(page.webContents);
+      cdpStub.stateValue = {
+        open: null,
+        click: { t: Date.now(), isTop: true, crossOrigin: false, frameHost: 'site.test', topHost: 'site.test', href: 'https://site.test/blank-ok' },
+      };
+clickOn(page.webContents);
       commit({ t: 'commit', url: 'https://site.test/blank-ok', text: 'x', media: false, isTop: true, crossOrigin: false, target: 'blank' });
       await settle();
       assert.ok(!findInspector(known), 'the clicked blank commit does not wait on verification');
@@ -1970,7 +2044,7 @@ test('main process wiring (Electron stub)', async t => {
       page.webContents.__openHandler({ url: CORONIS, disposition: 'default' });
       await settle();
       assert.ok(!openPublished(CORONIS), 'no tab was opened for the coronis router');
-      assert.ok(!findInspector(known), 'no hidden inspector either — a campaign destination is denied before any load');
+      assert.ok(!findInspector(known), 'a campaign destination is denied before any hidden load (no inspector created)');
       // The decision is logged with the fingerprint reason (the field log is
       // the assertion surface: the user-visible notice is rate-limited to one
       // per five seconds and an earlier test may own the slot).

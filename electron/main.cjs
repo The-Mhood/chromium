@@ -857,18 +857,29 @@ async function handleWindowOpen(details, contents) {
     const attributed = pickAttribution({ url, pageState: probe });
     const hasClickEvidence = !!attributed && attributed.via === 'click' && sameAnchorHref(attributed.href, url);
     const hasOpenRecord = !!(probe && probe.open);
-    if (hasClickEvidence || (!hasOpenRecord && engine.popupPolicy.firstGapLinkOpen(contents.id))) {
+    // ONLY positive click evidence (a click record whose href matches the
+    // destination exactly) earns the immediate publish path. The previous
+    // firstGapLinkOpen fallback allowed the first foreground-tab open of
+    // an activation to skip commit verification when CDP records were
+    // unavailable — but ad scripts firing window.open() inside a click
+    // handler produce exactly that shape (foreground-tab + fresh input +
+    // no records), so the fallback let ads flash as tabs on Mac. With the
+    // fallback removed, every no-evidence open goes through the hidden
+    // inspector: a real link click still passes (its destination IS the
+    // link's href), an ad redirect dies in the inspector before any tab
+    // chip is created.
+    if (hasClickEvidence) {
       engine.popupPolicy.noteLinkOpenUsed(contents.id);
       await handleLinkClickOpen({ url, sourceUrl, disposition, contents, atMs, pageState: probe });
       return;
     }
-    // Scripted evidence (a window.open record) or a second+ open of the
-    // activation: classify as scripted so the quota, the repeat-popup rule
-    // and the hidden verification all apply. `likelyLinkClick` is the
-    // no-records gap case with a fresh real gesture: the popunder
-    // domain-jump check is then relaxed on the commit (an honest
-    // cross-domain redirect of the user's own link must keep working even
-    // without DevTools) while the list checks stay fully active.
+    // Scripted evidence (a window.open record) or a no-evidence open:
+    // classify as scripted so the quota, the repeat-popup rule and the
+    // hidden verification all apply. likelyLinkClick is the no-records
+    // gap case with a fresh real gesture: the popunder domain-jump check
+    // is then relaxed on the commit (an honest cross-domain redirect of
+    // the user's own link must keep working even without DevTools) while
+    // the list checks stay fully active.
     treatAsScripted = true;
     likelyLinkClick = !hasOpenRecord && engine.popupPolicy.freshInput(contents.id, atMs);
   }
@@ -1200,6 +1211,21 @@ function wireBrowsingContents(contents, id, opts = {}) {
     // plus reinstall for a tab whose debugger was detached — otherwise one
     // transient attach failure left the tab feature-less for its life.
     if (typeof syncPageScripts === 'function') syncPageScripts(contents);
+  });
+  contents.on('did-start-loading', () => {
+    // A new document is loading: the view must reflect the loading state
+    // immediately. Without this, a page that starts loading while the tab
+    // is already visible can freeze — the layout never re-runs and the old
+    // frame stays painted (the YouTube "load freeze / glitch" symptom).
+    if (onLayout) applyLayout();
+  });
+  contents.on('did-stop-loading', () => {
+    // Loading finished (success or failure): the document is either on
+    // screen or about to show a blocked/failed card. Re-apply the layout so
+    // the view and the card agree — without it a finished load can leave
+    // the tab on a stale frame (glitch) or stuck on the loading card (hang).
+    issueHidden.delete(id);
+    if (onLayout) applyLayout();
   });
   contents.on('did-navigate', () => {
     issueHidden.delete(id);

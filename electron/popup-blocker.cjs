@@ -399,11 +399,12 @@ function createPopupPolicy(options = {}) {
     // popup through inside the window. Ad redirectors fire one popup per
     // user action, so a second script open from the same page is unwanted:
     // block it and report the earlier popup's URL so the main process can
-    // close that tab too. Link clicks (foreground-tab) are user
-    // navigations, not popups — a page that legitimately popped once must
-    // not swallow the user's next link click.
+    // close that tab too. Link-shaped opens (foreground-tab) never set
+    // repeatOpeners — even when CDP is unavailable and they fall through
+    // the scripted path, they are user-navigation-shaped, and a fresh
+    // click must not be swallowed by the previous activation's popup.
     const repeat = repeatOpeners.get(contentsId);
-    if (!isLinkClick && repeat && atMs - repeat.firstAt < REPEAT_WINDOW_MS) {
+    if (disposition !== 'foreground-tab' && repeat && atMs - repeat.firstAt < REPEAT_WINDOW_MS) {
       return { allowed: false, reason: 'repeat-popup', needsCommit: false, earlierUrl: repeat.url };
     }
 
