@@ -545,6 +545,35 @@ test('main process wiring (Electron stub)', async t => {
     await calls.ipcHandles.get('core:close')(fakeEvent(), 'tab-3');
   });
 
+  await t.test('Windows: media fullscreen uses native setFullScreen (taskbar hidden), not maximise', async () => {
+    // Req 4/8: on Windows, maximize() does NOT hide the taskbar, so media
+    // fullscreen must use win.setFullScreen(true) to truly cover the screen.
+    // The shared media-fullscreen test above exercises the macOS/maximize
+    // branch; this one exercises the win32 branch specifically.
+    const realPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      await calls.ipcHandles.get('core:focus')(fakeEvent(), 'tab-win', true);
+      await calls.ipcHandles.get('core:navigate')(fakeEvent(), 'tab-win', 'https://media.example.com/watch');
+      const view = winStub().contentView.__views[0];
+
+      view.webContents.emit('enter-html-full-screen');
+      assert.equal(winStub().__fullscreen, true, 'Windows media fullscreen enters native OS fullscreen');
+      assert.equal(winStub().__maximized, false, 'the win32 path does not rely on maximize()');
+      assert.deepEqual(view.__bounds, { x: 0, y: 0, width: 1440, height: 1000 },
+        'the player view covers the full window');
+
+      view.webContents.emit('leave-html-full-screen');
+      assert.equal(winStub().__fullscreen, false, 'exiting media fullscreen leaves native fullscreen');
+      assert.deepEqual(view.__bounds, { x: 0, y: 96, width: 1440, height: 904 },
+        'the layout returned below the chrome');
+
+      await calls.ipcHandles.get('core:close')(fakeEvent(), 'tab-win');
+    } finally {
+      Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
+    }
+  });
+
   // Shared helpers for the hostile-page scenarios below. The layout keeps
   // the ACTIVE tab view as the last child (z-order), so views are identified
   // by exclusion — the inspector is the one view the test did not create.
