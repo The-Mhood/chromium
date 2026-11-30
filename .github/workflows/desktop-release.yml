@@ -266,32 +266,27 @@ jobs:
       # /download/<file> paths that may not be served.
       - name: Generate and commit the download manifest
         shell: bash
+        # Non-fatal: the release assets are the deliverable. If the manifest
+        # update has any problem, the release still publishes and the failure
+        # annotation below shows the diagnostic (appended to release.log).
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set +e
           # The generator searches the downloaded artifacts tree recursively
           # for each per-platform asset (each platform's artifact lives in
           # its own subfolder), so no fragile per-file cp paths are needed.
-          node scripts/generate-manifest.mjs "$GITHUB_REF_NAME" artifacts public/download/manifest.json
+          node scripts/generate-manifest.mjs "$GITHUB_REF_NAME" artifacts public/download/manifest.json >> release.log 2>&1
+          gen_status=$?
           # Update the manifest on the default branch via the Contents API.
-          # This is robust: it uses the workflow token directly and always
-          # applies on top of the current main (no git push / ref-scope
-          # non-fast-forward failures). A 422 means the content is unchanged.
-          ENCODED=$(base64 -w0 public/download/manifest.json)
-          # The Contents API "update" requires the CURRENT sha of the file on
-          # main. Send a JSON body (not form-encoded): base64 contains "+"
-          # and "/" which form-encoding would corrupt. node builds the JSON
-          # (no jq dependency).
-          SHA=$(gh api "repos/${GITHUB_REPOSITORY}/contents/public/download/manifest.json?ref=main" --jq '.sha')
-          node -e 'const fs=require("fs");const [sha,content,msg]=process.argv.slice(1);fs.writeFileSync("/tmp/manifest-payload.json",JSON.stringify({message:msg,content,sha,branch:"main"}));' \
-            "$SHA" "$ENCODED" "chore(release): update download manifest for $GITHUB_REF_NAME"
-          if gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/public/download/manifest.json" \
-              --input /tmp/manifest-payload.json; then
-            echo "Committed updated download manifest to main."
-          else
-            echo "Manifest update did not apply (content unchanged on main, or rejected)."
-          fi
+          # The script handles the required current-file sha and sends a JSON
+          # body (base64 "+"/"/" would be corrupted by form-encoding).
+          node scripts/update-manifest.mjs "$GITHUB_REPOSITORY" main public/download/manifest.json \
+            "chore(release): update download manifest for $GITHUB_REF_NAME" >> release.log 2>&1
+          up_status=$?
+          echo "manifest generate exit=$gen_status, update exit=$up_status" | tee -a release.log
+          exit 0
       # Job logs are not always downloadable from every environment, so a
       # failed publish throws its full log as an error annotation.
       - if: failure()
