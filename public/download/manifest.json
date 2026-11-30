@@ -1,5 +1,5 @@
 {
-  "version": "1.0.30",
+  "version": "1.0.31",
   "source": "chromiumcore-source.zip",
   "releases": [
     {
@@ -8,8 +8,8 @@
       "name": "Windows 64-bit",
       "file": "ChromiumCore-1.0.0-win32-x64.exe",
       "size": "151.6 MB",
-      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.30/ChromiumCore-1.0.0-win32-x64.exe",
-      "tag": "v1.0.30"
+      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-win32-x64.exe",
+      "tag": "v1.0.31"
     },
     {
       "platform": "darwin",
@@ -17,8 +17,8 @@
       "name": "macOS Apple Silicon",
       "file": "ChromiumCore-1.0.0-darwin-arm64.zip",
       "size": "118.2 MB",
-      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.30/ChromiumCore-1.0.0-darwin-arm64.zip",
-      "tag": "v1.0.30"
+      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-darwin-arm64.zip",
+      "tag": "v1.0.31"
     },
     {
       "platform": "darwin",
@@ -26,8 +26,8 @@
       "name": "macOS Intel",
       "file": "ChromiumCore-1.0.0-darwin-x64.zip",
       "size": "122.3 MB",
-      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.30/ChromiumCore-1.0.0-darwin-x64.zip",
-      "tag": "v1.0.30"
+      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-darwin-x64.zip",
+      "tag": "v1.0.31"
     },
     {
       "platform": "android",
@@ -35,8 +35,8 @@
       "name": "Android TV",
       "file": "ChromiumCore-1.0.0-android-universal.apk",
       "size": "1.7 MB",
-      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.30/ChromiumCore-1.0.0-android-universal.apk",
-      "tag": "v1.0.30"
+      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-android-universal.apk",
+      "tag": "v1.0.31"
     },
     {
       "platform": "android",
@@ -44,8 +44,8 @@
       "name": "Android TV install package",
       "file": "ChromiumCore-1.0.0-android-tv-app.zip",
       "size": "1.7 MB",
-      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.30/ChromiumCore-1.0.0-android-tv-app.zip",
-      "tag": "v1.0.30"
+      "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-android-tv-app.zip",
+      "tag": "v1.0.31"
     }
   ]
 }

@@ -279,12 +279,13 @@ jobs:
           # applies on top of the current main (no git push / ref-scope
           # non-fast-forward failures). A 422 means the content is unchanged.
           ENCODED=$(base64 -w0 public/download/manifest.json)
-          # Send a JSON body (not form-encoded): base64 contains "+" and "/"
-          # which form-encoding would corrupt ("+" -> space), invalidating the
-          # content the Contents API receives.
-          jq -n --arg msg "chore(release): update download manifest for $GITHUB_REF_NAME" \
-              --arg content "$ENCODED" \
-              '{message: $msg, content: $content, branch: "main"}' > /tmp/manifest-payload.json
+          # The Contents API "update" requires the CURRENT sha of the file on
+          # main. Send a JSON body (not form-encoded): base64 contains "+"
+          # and "/" which form-encoding would corrupt. node builds the JSON
+          # (no jq dependency).
+          SHA=$(gh api "repos/${GITHUB_REPOSITORY}/contents/public/download/manifest.json?ref=main" --jq '.sha')
+          node -e 'const fs=require("fs");const [sha,content,msg]=process.argv.slice(1);fs.writeFileSync("/tmp/manifest-payload.json",JSON.stringify({message:msg,content,sha,branch:"main"}));' \
+            "$SHA" "$ENCODED" "chore(release): update download manifest for $GITHUB_REF_NAME"
           if gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/public/download/manifest.json" \
               --input /tmp/manifest-payload.json; then
             echo "Committed updated download manifest to main."
