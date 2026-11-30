@@ -56,17 +56,33 @@ function humanSize(bytes) {
   return `${value.toFixed(value >= 100 || unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
+/** Recursively find a file by basename under a directory. The workflow
+ *  downloads each platform's artifact into its own subfolder, so the
+ *  assets are not all in one flat directory. */
+async function findByName(dir, name) {
+  let entries;
+  try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return null; }
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = await findByName(full, name);
+      if (found) return found;
+    } else if (entry.name === name) {
+      return full;
+    }
+  }
+  return null;
+}
+
 const repo = 'The-Mhood/chromium';
 const releases = [];
 for (const asset of ASSETS) {
-  const file = path.join(assetDir, asset.file);
-  let stat;
-  try {
-    stat = await fs.stat(file);
-  } catch {
-    console.error(`Missing expected release asset: ${file}`);
+  const file = await findByName(assetDir, asset.file);
+  if (!file) {
+    console.error(`Missing expected release asset: ${asset.file} (searched ${assetDir})`);
     process.exit(1);
   }
+  const stat = await fs.stat(file);
   releases.push({
     platform: asset.platform,
     arch: asset.arch,

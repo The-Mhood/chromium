@@ -270,24 +270,23 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Flatten the per-platform artifacts the manifest covers into one
-          # directory for the generator.
-          mkdir -p release-assets
-          cp artifacts/ChromiumCore-win32-x64/ChromiumCore-1.0.0-win32-x64.exe release-assets/
-          cp artifacts/ChromiumCore-darwin-arm64/ChromiumCore-1.0.0-darwin-arm64.zip release-assets/
-          cp artifacts/ChromiumCore-darwin-x64/ChromiumCore-1.0.0-darwin-x64.zip release-assets/
-          cp artifacts/ChromiumCore-android-tv/ChromiumCore-1.0.0-android-universal.apk release-assets/
-          cp artifacts/ChromiumCore-android-tv-app/ChromiumCore-1.0.0-android-tv-app.zip release-assets/
-          node scripts/generate-manifest.mjs "$GITHUB_REF_NAME" release-assets public/download/manifest.json
+          # The generator searches the downloaded artifacts tree recursively
+          # for each per-platform asset (each platform's artifact lives in
+          # its own subfolder), so no fragile per-file cp paths are needed.
+          node scripts/generate-manifest.mjs "$GITHUB_REF_NAME" artifacts public/download/manifest.json
           # Update the manifest on the default branch via the Contents API.
           # This is robust: it uses the workflow token directly and always
           # applies on top of the current main (no git push / ref-scope
           # non-fast-forward failures). A 422 means the content is unchanged.
           ENCODED=$(base64 -w0 public/download/manifest.json)
+          # Send a JSON body (not form-encoded): base64 contains "+" and "/"
+          # which form-encoding would corrupt ("+" -> space), invalidating the
+          # content the Contents API receives.
+          jq -n --arg msg "chore(release): update download manifest for $GITHUB_REF_NAME" \
+              --arg content "$ENCODED" \
+              '{message: $msg, content: $content, branch: "main"}' > /tmp/manifest-payload.json
           if gh api -X PUT "repos/${GITHUB_REPOSITORY}/contents/public/download/manifest.json" \
-              -f "message=chore(release): update download manifest for $GITHUB_REF_NAME" \
-              -f "content=$ENCODED" \
-              -f "branch=main"; then
+              --input /tmp/manifest-payload.json; then
             echo "Committed updated download manifest to main."
           else
             echo "Manifest update did not apply (content unchanged on main, or rejected)."
