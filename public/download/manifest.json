@@ -7,7 +7,8 @@
       "arch": "x64",
       "name": "Windows 64-bit",
       "file": "ChromiumCore-1.0.0-win32-x64.exe",
-      "size": "151.6 MB",
+      "size": "152 MB",
+      "sha256": "16363fab23719c5e7efde0bd85bfed13219adcb4beb9609aecf54b4a0a0d84fb",
       "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-win32-x64.exe",
       "tag": "v1.0.31"
     },
@@ -16,7 +17,8 @@
       "arch": "arm64",
       "name": "macOS Apple Silicon",
       "file": "ChromiumCore-1.0.0-darwin-arm64.zip",
-      "size": "118.2 MB",
+      "size": "118 MB",
+      "sha256": "2af21ed0fb8a077ee6376740e43c66e75af3648c2d7c99c449b05bfd84618240",
       "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-darwin-arm64.zip",
       "tag": "v1.0.31"
     },
@@ -25,7 +27,8 @@
       "arch": "x64",
       "name": "macOS Intel",
       "file": "ChromiumCore-1.0.0-darwin-x64.zip",
-      "size": "122.3 MB",
+      "size": "122 MB",
+      "sha256": "7ce25a01b976413c096169bca60625c4a82f33d33d27fcb1f4d9b03a35cb0c37",
       "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-darwin-x64.zip",
       "tag": "v1.0.31"
     },
@@ -35,6 +38,7 @@
       "name": "Android TV",
       "file": "ChromiumCore-1.0.0-android-universal.apk",
       "size": "1.7 MB",
+      "sha256": "b884c923293cb5f501310d8be09b45d545cd722a92ba3cf19ad479d71ba15ded",
       "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-android-universal.apk",
       "tag": "v1.0.31"
     },
@@ -44,6 +48,7 @@
       "name": "Android TV install package",
       "file": "ChromiumCore-1.0.0-android-tv-app.zip",
       "size": "1.7 MB",
+      "sha256": "eb8d7c95c30b7262dc1086ffd62926942d265d51afe82b0df32a6cefc6bca83d",
       "url": "https://github.com/The-Mhood/chromium/releases/download/v1.0.31/ChromiumCore-1.0.0-android-tv-app.zip",
       "tag": "v1.0.31"
     }
