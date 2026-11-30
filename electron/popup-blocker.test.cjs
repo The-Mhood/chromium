@@ -899,3 +899,43 @@ test('verdict: ordinary destinations are unaffected by the fingerprint', () => {
   // fingerprint closes. (A cross-domain jump would already be a popunder.)
   assert.equal(verdict({ intendedUrl: LWTZ, finalUrl: LWTZ }).block, false, 'without the detector a direct commit to the ad URL passes');
 });
+
+// --- Req 3: a download click grants NO scripted-open permission -------------
+
+test('3: a download gesture blocks scripted opens within the gesture window', () => {
+  const { policy, at, classify } = makePolicy();
+  // A scripted open with fresh real input would normally be allowed (with
+  // commit verification). Record a download gesture first — the user just
+  // clicked a download link on this page.
+  policy.noteDownloadGesture(1);
+  const decision = classify({
+    url: 'https://popup-target.test/open',
+    pageState: { ageMs: 100 }, // fresh activation
+    disposition: 'default',
+  });
+  assert.equal(decision.allowed, false, 'a download click blocks a scripted open');
+  assert.equal(decision.reason, 'download-gesture');
+  assert.equal(decision.needsCommit, false);
+});
+
+test('3: the download-gesture block expires after the gesture window', () => {
+  const { policy, at, classify } = makePolicy();
+  policy.noteDownloadGesture(1);
+  // Just inside the window: blocked.
+  at(1_000_000 + 1400);
+  assert.equal(classify({ pageState: { ageMs: 100 } }).allowed, false, 'blocked inside the window');
+  // Past the window: a fresh activation's scripted open is allowed again
+  // (the download is long settled; the gesture no longer applies).
+  at(1_000_000 + 2000);
+  const decision = classify({ pageState: { ageMs: 100 } });
+  assert.equal(decision.allowed, true, 'allowed after the gesture window elapses');
+  assert.equal(decision.needsCommit, true, 'still verified in the hidden inspector');
+});
+
+test('3: forget() clears the download gesture', () => {
+  const { policy, classify } = makePolicy();
+  policy.noteDownloadGesture(1);
+  assert.equal(classify({ pageState: { ageMs: 100 } }).allowed, false, 'blocked before forget');
+  policy.forget(1);
+  assert.equal(classify({ pageState: { ageMs: 100 } }).allowed, true, 'allowed after forget');
+});

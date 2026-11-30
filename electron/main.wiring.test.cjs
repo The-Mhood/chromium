@@ -2370,6 +2370,35 @@ clickOn(page.webContents);
     } finally { await closeTabs('dl-ad'); }
   });
 
+  await t.test('3: a download click blocks a scripted open fired in the same window (download-gesture)', async () => {
+    // Req 3: a user click that initiates a download must NOT grant ad scripts
+    // permission to open tabs. The ad fires window.open() in the same click
+    // handler as the download (same-domain destination, so the list and
+    // cross-origin checks would NOT catch it) — the download gesture must.
+    const { view: page, known } = await freshTab('dl-gesture', 'https://media.example.com/watch');
+    try {
+      clickOn(page.webContents);
+      // The legitimate download — records a download intent + gesture.
+      page.webContents.__openHandler({ url: 'https://media.example.com/clip.mp4', disposition: 'foreground-tab' });
+      await settle();
+      const carrier = findInspector(known);
+      assert.ok(carrier, 'the download was routed to the hidden carrier');
+      const viewsBefore = winStub().contentView.__views.filter(v => !known.has(v)).length;
+      // A scripted open fired alongside, same domain, not a listed ad: without
+      // the download gesture it would pass classify and open a tab.
+      page.webContents.__openHandler({ url: 'https://media.example.com/promo-offer', disposition: 'default' });
+      await settle();
+      assert.ok(!openPublished('https://media.example.com/promo-offer'),
+        'the scripted open piggybacking on the download click was not published');
+      const viewsAfter = winStub().contentView.__views.filter(v => !known.has(v)).length;
+      assert.equal(viewsAfter, viewsBefore, 'no new view or inspector was created for the piggybacking open');
+      // Settle the download carrier so it does not linger into later tests.
+      const item = makeDownloadItem('https://media.example.com/clip.mp4', 'clip.mp4');
+      fireDownload(carrier.webContents, item);
+      assert.equal(item.__cancelled(), false, 'the legitimate download was not cancelled');
+    } finally { await closeTabs('dl-gesture'); }
+  });
+
   await t.test('1C: a fake download button pointing at a listed ad/threat is cancelled', async () => {
     const { view: page, known } = await freshTab('dl-fake', 'https://media.example.com/watch');
     try {

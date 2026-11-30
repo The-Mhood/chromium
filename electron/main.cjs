@@ -881,6 +881,17 @@ async function handleWindowOpen(details, contents) {
     startHiddenDownload(url, sourceUrl);
     return;
   }
+  // A download click grants the page NO permission to open browsing contexts.
+  // If the user just initiated a download on this tab, any other (non-download)
+  // open from the same activation is an ad script piggybacking on the download
+  // gesture — deny it now, before the popup policy even runs. This catches the
+  // ordering where the download intent was recorded before the ad's window.open.
+  if (hasAnyDownloadIntent(contents.id)) {
+    logPopup({ source: safeHost(sourceUrl), url, disposition, decision: 'deny', reason: 'download-gesture', created: false, stage: 'window-open' });
+    recordBlocked('Pop-up', url, sourceUrl);
+    noticePopupBlocked(url, sourceUrl, 'download-gesture');
+    return;
+  }
   // Slow double-click, CDP-INDEPENDENT: the second fresh open of the same
   // destination while the first is still pending (the claim made by the
   // first click in handleLinkClickOpen). It decides on the dedup state
@@ -990,7 +1001,7 @@ async function handleWindowOpen(details, contents) {
   // the commit inspector applies regardless: `viaLinkClick` alone (fresh
   // input, no CDP records) is the exact shape an ad script produces when
   // it fires window.open() inside the user's click handler.
-  startCommitVerification({ url, sourceUrl, viaLinkClick: likelyLinkClick });
+  startCommitVerification({ url, sourceUrl, viaLinkClick: likelyLinkClick, openerContentsId: contents.id });
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,7 +1018,7 @@ async function handleWindowOpen(details, contents) {
 //                No tab, no window, no chip, no flash.
 // ---------------------------------------------------------------------------
 
-function startCommitVerification({ url, sourceUrl, viaLinkClick = false }) {
+function startCommitVerification({ url, sourceUrl, viaLinkClick = false, openerContentsId = null }) {
   if (!win || win.isDestroyed()) return;
   // Campaign-shaped destinations never even get a hidden load: the URL is
   // already the ad landing, so no redirect chain can be vetted — deny now
@@ -1025,7 +1036,7 @@ function startCommitVerification({ url, sourceUrl, viaLinkClick = false }) {
   // tab's own first load is re-checked against the same domain-fidelity
   // rule. Link clicks are exempt — their first navigation is the user's
   // choice, not a popup continuation.
-  const record = { url, sourceUrl, view, openedAt: Date.now(), committed: false, settled: false, timer: null, viaLinkClick: viaLinkClick === true, armTabWatch: viaLinkClick !== true };
+  const record = { url, sourceUrl, view, openedAt: Date.now(), committed: false, settled: false, timer: null, viaLinkClick: viaLinkClick === true, armTabWatch: viaLinkClick !== true, openerContentsId };
   inspectors.set(contents.id, record);
   view.setVisible(false); // never painted, ever
   view.setBounds({ x: -1, y: -1, width: 0, height: 0 });
@@ -1052,6 +1063,20 @@ function startCommitVerification({ url, sourceUrl, viaLinkClick = false }) {
     if (record.settled || record.committed) return;
     record.committed = true;
     const finalUrl = contents.getURL();
+    // DOWNLOAD-GESTURE BLOCK (commit-time): the open was requested BEFORE the
+    // download intent was recorded (an ad script's window.open fired first in
+    // the same click handler), so the immediate classify allowed it with a
+    // hidden verification. By the time the destination commits, the download
+    // intent is recorded — a download click grants no browsing-context
+    // permission, so this scripted open is an ad piggybacking on the download
+    // gesture and is blocked here, before any tab chip is created.
+    if (record.openerContentsId != null && hasAnyDownloadIntent(record.openerContentsId)) {
+      logPopup({ source: safeHost(record.sourceUrl), url: finalUrl, disposition: 'verify', decision: 'deny', reason: 'download-gesture', created: false, stage: 'commit' });
+      recordBlocked('Pop-up', finalUrl, record.sourceUrl);
+      noticePopupBlocked(finalUrl, record.sourceUrl, 'download-gesture');
+      resolveInspector(contents, { block: true, type: 'Pop-up', reason: 'download-gesture', url: finalUrl });
+      return;
+    }
     const hit = engine.matchMainFrame(finalUrl, sourceUrl);
     // CROSS-ORIGIN SCRIPTTED REDIRECT: a scripted open that commits to a
     // different registrable domain than the source page is the canonical
@@ -1716,10 +1741,27 @@ const DOWNLOAD_INTENT_WINDOW_MS = 15000;
 
 /** Record that the user initiated a download of `url` from `sourceUrl` in
  *  the contents identified by `contentsId`. Repeated intents for the same
- *  destination refresh the window. */
+ *  destination refresh the window. The gesture is also handed to the popup
+ *  policy so a download click grants the page NO scripted-open permission
+ *  (an ad firing window.open() alongside is blocked — see Fix 3). */
 function noteDownloadIntent(contentsId, url, sourceUrl) {
   if (contentsId == null || !url) return;
   downloadIntents.set(contentsId, { url, sourceUrl, atMs: Date.now(), consumed: false });
+  try { engine.popupPolicy.noteDownloadGesture(contentsId); } catch { /* policy optional */ }
+}
+
+/** True when there is ANY active, unconsumed download intent for this
+ *  contents (regardless of destination). Used to block scripted opens that
+ *  piggyback on a download click. */
+function hasAnyDownloadIntent(contentsId) {
+  const intent = downloadIntents.get(contentsId);
+  if (!intent) return false;
+  if (intent.consumed) return false;
+  if (Date.now() - intent.atMs > DOWNLOAD_INTENT_WINDOW_MS) {
+    downloadIntents.delete(contentsId);
+    return false;
+  }
+  return true;
 }
 
 /** True when there is an active, unconsumed download intent for this

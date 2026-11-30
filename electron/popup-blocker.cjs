@@ -233,6 +233,14 @@ function createPopupPolicy(options = {}) {
   // Cross-origin click-open tracking: webContents id -> { firstAt } of the
   // last allowed LINK click from a cross-origin iframe on that page.
   const repeatCrossOriginClicks = new Map();
+  // Download-gesture tracking: webContents id -> atMs of the last real
+  // download the user initiated on that page. A download click grants the
+  // page NO scripted-open permission: an ad script firing window.open() in
+  // the same click handler (or a delayed setTimeout) must not be able to
+  // piggyback on the download's fresh input and open an ad tab. The main
+  // process records the gesture when it notes a download intent; any
+  // scripted open from that activation within GESTURE_WINDOW_MS is blocked.
+  const downloadGestures = new Map();
 
   function settingsOf() {
     const s = getSettings();
@@ -272,6 +280,16 @@ function createPopupPolicy(options = {}) {
     const entry = pageInput.get(contentsId) || { lastInputAt: 0, opens: 0, observed: false };
     entry.linkOpenUsed = true;
     pageInput.set(contentsId, entry);
+  }
+
+  /** Record that the user just initiated a DOWNLOAD on this contents. The
+   *  download click is a real gesture, but it authorizes the download only —
+   *  it grants the page NO permission to open browsing contexts, so any
+   *  scripted open fired alongside (same click handler or a delayed timer)
+   *  is blocked by classifyWindowOpen while this gesture is active. */
+  function noteDownloadGesture(contentsId) {
+    if (contentsId == null) return;
+    downloadGestures.set(contentsId, now());
   }
 
   /**
@@ -342,6 +360,20 @@ function createPopupPolicy(options = {}) {
     // A hidden background tab is never a user workflow.
     if (disposition === 'background-tab') {
       return { allowed: false, reason: 'background-tab', needsCommit: false };
+    }
+    // DOWNLOAD-GESTURE BLOCK: the user just initiated a download on this
+    // page. That click is a real gesture, but it authorizes the download
+    // only — it grants the page NO permission to open browsing contexts. An
+    // ad script that fires window.open() in the same click handler (or a
+    // delayed setTimeout) would otherwise piggyback on the download's fresh
+    // input and slip past the gesture check; this blocks every scripted open
+    // from that activation while the download gesture is active. Link-click
+    // opens never reach here (they take the immediate path on positive click
+    // evidence), and a download-shaped open is routed to the hidden-download
+    // pipeline before classify is ever called.
+    const downloadGestureAt = downloadGestures.get(contentsId);
+    if (downloadGestureAt !== undefined && atMs - downloadGestureAt <= GESTURE_WINDOW_MS) {
+      return { allowed: false, reason: 'download-gesture', needsCommit: false };
     }
     // Frame attribution: which frame's action caused THIS open. Two
     // mechanisms open tabs:
@@ -450,6 +482,7 @@ function createPopupPolicy(options = {}) {
     pageInput.delete(contentsId);
     repeatOpeners.delete(contentsId);
     repeatCrossOriginClicks.delete(contentsId);
+    downloadGestures.delete(contentsId);
   }
 
   /** True when REAL input (click/key) was observed on this contents within
@@ -476,6 +509,7 @@ function createPopupPolicy(options = {}) {
     freshInput,
     firstGapLinkOpen,
     noteLinkOpenUsed,
+    noteDownloadGesture,
     forget,
     getRegistrableDomain,
   };
