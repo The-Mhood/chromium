@@ -54,6 +54,7 @@ class FullscreenController {
     this._listeners = new Set();
 
     this.userFullscreen = false;
+    this.autoFullscreen = false;
     this.mediaTabId = null;
     this.chromeVisible = true;
     this.activeTabId = options.activeTabId ?? null;
@@ -75,12 +76,17 @@ class FullscreenController {
     }
   }
 
-  /** The OS window is in native fullscreen only for the user's own
-   *  (browser) fullscreen. Media fullscreen is window-level and uses
-   *  window-maximize instead, so a document-fullscreen element is never
-   *  fought by an OS transition. */
+  /** The OS window should be in native fullscreen when the user took the
+   *  browser fullscreen OR the idle auto-entry engaged. Media fullscreen is
+   *  deliberately NOT OS fullscreen: it maximises the window so the chrome
+   *  can return on top of it (`window-maximize`). Three distinct kinds of
+   *  fullscreen are coordinated here:
+   *   - browser fullscreen  — `userFullscreen` (F11 / maximize dot / OS shortcut)
+   *   - idle auto fullscreen — `autoFullscreen` (10 s of genuine inactivity)
+   *   - media-element fullscreen — `mediaActive` (window-maximize, NOT OS)
+   * Returning true here means "this tick must make the OS window fullscreen". */
   get wantsWindowFullscreen() {
-    return this.userFullscreen;
+    return this.userFullscreen || this.autoFullscreen;
   }
 
   get mediaActive() {
@@ -98,20 +104,26 @@ class FullscreenController {
     return this.chromeHidden() ? 0 : this.chromeHeight;
   }
 
-  /** The 10 s idle hide only applies where the header belongs to the page:
-   *  the window is focused AND an external page or browser fullscreen is on
-   *  screen. Internal (workspace) pages and unfocused windows keep the
-   *  header. */
+  /** The chrome may auto-hide only where the header belongs to the page:
+   *  the window is focused AND an external page is on screen OR the window is
+   *  (or is about to become) fullscreen — user, idle-auto, or media. Internal
+   *  (workspace) pages and unfocused windows keep the header. */
   autoHideAllowed() {
-    return this._windowFocused && (this._showingExternal || this.userFullscreen);
+    return this._windowFocused && (this._showingExternal || this.wantsWindowFullscreen || this.mediaActive);
   }
 
   // ------------------------------------------------------------------ state
 
   /** Any user interaction in the window or a page — including while media is
-   *  fullscreen: the header comes back and hides again after the idle time. */
+   *  fullscreen: the header comes back, any idle auto-fullscreen is exited,
+   *  and the inactivity clock restarts (so it can re-engage after the next
+   *  idle window). */
   activity() {
     this._lastActivityAt = this._now();
+    if (this.autoFullscreen && !this.userFullscreen) {
+      this.autoFullscreen = false;
+      this._emit({ type: 'window-fullscreen', value: false });
+    }
     if (!this.chromeVisible) {
       this.chromeVisible = true;
       this._emit({ type: 'chrome', visible: true, reason: 'activity' });
@@ -119,22 +131,43 @@ class FullscreenController {
     }
   }
 
-  /** Idle-timer tick, driven by the main process (every ~250 ms). Hides the
-   *  chrome exactly IDLE_MS after the last activity:
-   *   - media fullscreen: the media already hid it on entry; this re-hides
-   *     it after any activity-based reveal (immediate on entry, 10 s after
-   *     the last interaction afterwards — never sooner);
-   *   - otherwise: only in the auto-hide context (focused + page on screen). */
+  /** Idle-timer tick, driven by the main process (every ~250 ms). Two jobs:
+   *   1. Idle auto-entry: exactly IDLE_MS (10 s) after the last activity, with
+   *      a focused window and an external page on screen and no media/user
+   *      fullscreen already active, the BROWSER enters OS window fullscreen
+   *      (the page occupies the screen, the chrome hides). Any subsequent
+   *      activity exits it and the clock restarts, so it re-engages after the
+   *      next idle window.
+   *   2. Chrome auto-hide: in the hide context the header hides exactly
+   *      IDLE_MS after the last activity — immediately on media entry, or
+   *      once idle in (user/auto) fullscreen.
+   * There is exactly one clock and one entry path: no competing timers. */
   tick({ windowFocused, showingExternal, cursorMoved = false } = {}) {
     if (windowFocused !== undefined) this._windowFocused = windowFocused;
     if (showingExternal !== undefined) this._showingExternal = showingExternal;
     if (cursorMoved) this._lastActivityAt = this._now();
-    if (this.chromeVisible && this._now() - this._lastActivityAt >= this.idleMs &&
-        (this.mediaActive || this.autoHideAllowed())) {
+    const idle = this._now() - this._lastActivityAt >= this.idleMs;
+
+    // (1) Idle auto-entry into OS window fullscreen. Guarded so it never
+    //     fires while the user already took the browser fullscreen, while
+    //     media is fullscreen (that uses window-maximize, not an OS
+    //     transition), or while already auto-fullscreen (idempotent).
+    if (idle && !this.autoFullscreen && !this.userFullscreen && !this.mediaActive &&
+        this._windowFocused && this._showingExternal) {
+      this.autoFullscreen = true;
+      this.chromeVisible = false;
+      this._emit({ type: 'window-fullscreen', value: true });
+      this._emit({ type: 'chrome', visible: false, reason: 'idle-auto' });
+      this._emit({ type: 'layout' });
+      return;
+    }
+
+    // (2) Chrome auto-hide exactly IDLE_MS after the last activity.
+    if (this.chromeVisible && idle && (this.mediaActive || this.autoHideAllowed())) {
       this.chromeVisible = false;
       // 'idle-media': the media already hid the chrome on entry; this is a
       // re-hide after an activity-based reveal. 'idle': the plain 10 s rule
-      // (focused window, external page on screen).
+      // (focused window, external page on screen, or fullscreen already on).
       this._emit({ type: 'chrome', visible: false, reason: this.mediaActive ? 'idle-media' : 'idle' });
       this._emit({ type: 'layout' });
     }
@@ -193,10 +226,12 @@ class FullscreenController {
     this._emit({ type: 'layout' });
   }
 
-  /** The user toggled browser (window) fullscreen: maximize dot, F11, OS shortcut. */
+  /** The user toggled browser (window) fullscreen: maximize dot, F11, OS shortcut.
+   *  Taking over clears any idle auto-fullscreen so the two never fight. */
   userToggle() {
     const before = this._wants();
     this.userFullscreen = !this.userFullscreen;
+    if (this.userFullscreen) this.autoFullscreen = false;
     this._lastActivityAt = this._now();
     this._maybeEmitWindow(before);
     this._emit({ type: 'layout' });
@@ -207,17 +242,24 @@ class FullscreenController {
     if (this.userFullscreen === value) return;
     const before = this._wants();
     this.userFullscreen = value;
+    if (value) this.autoFullscreen = false;
     this._lastActivityAt = this._now();
     this._maybeEmitWindow(before);
     this._emit({ type: 'layout' });
   }
 
   /** A different tab became active. `mediaIsFullscreen` is the real
-   *  webContents.isFullscreen() of the focused tab (source of truth). */
+   *  webContents.isFullscreen() of the focused tab (source of truth).
+   *  Switching tabs is activity: any idle auto-fullscreen is exited so the
+   *  window returns to a consistent, windowed state. */
   tabFocused(tabId, { mediaIsFullscreen = false } = {}) {
     const previousActive = this.activeTabId;
     this.activeTabId = tabId;
     this._lastActivityAt = this._now();
+    if (this.autoFullscreen) {
+      this.autoFullscreen = false;
+      this._emit({ type: 'window-fullscreen', value: false });
+    }
     // A hidden tab's media fullscreen is abandoned when we look away; the real
     // state of the focused tab is re-synced below.
     if (this.mediaTabId !== null && this.mediaTabId !== tabId) this._abandonMedia();
@@ -238,6 +280,13 @@ class FullscreenController {
   _adoptMedia(tabId) {
     this.mediaTabId = tabId;
     if (tabId !== this.activeTabId) return; // background: presented when focused
+    // Media fullscreen is window-level (maximize), not an OS transition: if an
+    // idle auto-fullscreen was active, hand the presentation over to media and
+    // drop the OS fullscreen so the two never fight.
+    if (this.autoFullscreen && !this.userFullscreen) {
+      this.autoFullscreen = false;
+      this._emit({ type: 'window-fullscreen', value: false });
+    }
     if (this.chromeVisible) {
       // Media is playing in fullscreen: the header goes away NOW, without
       // waiting for the inactivity timeout.
@@ -283,6 +332,12 @@ class FullscreenController {
     }
     if (this.activeTabId === tabId) this.activeTabId = null;
     this._lastActivityAt = this._now();
+    // Closing the active tab is activity: an idle auto-fullscreen must not
+    // linger with no tab to present.
+    if (this.autoFullscreen) {
+      this.autoFullscreen = false;
+      this._emit({ type: 'window-fullscreen', value: false });
+    }
     if (changed) this._emit({ type: 'layout' });
   }
 
@@ -302,10 +357,13 @@ class FullscreenController {
    *  handler and the re-assertion timer). */
   windowFullscreenChanged(actual) {
     if (actual && !this.userFullscreen) {
-      this.userFullscreen = true;
+      // The OS entered fullscreen. If we requested it (user or idle-auto),
+      // the intent flag is already set; an unsolicited OS entry (user
+      // shortcut) is adopted as a user session.
+      if (!this.autoFullscreen) this.userFullscreen = true;
       return;
     }
-    if (!actual && this.userFullscreen) {
+    if (!actual && this.wantsWindowFullscreen) {
       return; // stray drop: keep the intent, the window is re-asserted
     }
   }
@@ -313,7 +371,7 @@ class FullscreenController {
   // ------------------------------------------------------------------ impl
 
   _wants() {
-    return this.userFullscreen;
+    return this.userFullscreen || this.autoFullscreen;
   }
 
   _maybeEmitWindow(before) {

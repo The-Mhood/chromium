@@ -411,3 +411,124 @@ test('media maximize is not re-emitted when it is already in effect', () => {
   ctl.adoptMedia('tab-a');
   assert.equal(maximizeEffects().length, 1);
 });
+
+// --- Req 1A: 10 s genuine inactivity auto-enters OS window fullscreen -------
+
+test('1A: after ten idle seconds the browser auto-enters OS window fullscreen', () => {
+  const { ctl, windowEffects, at } = makeController();
+  // Before the idle window: no OS fullscreen, chrome visible.
+  assert.equal(ctl.wantsWindowFullscreen, false);
+  at(1_000_000 + IDLE_MS - 1);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.wantsWindowFullscreen, false, 'not yet idle: no auto fullscreen');
+  // Exactly at the idle threshold: the OS window enters fullscreen.
+  at(1_000_000 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true);
+  assert.equal(ctl.wantsWindowFullscreen, true, 'OS window fullscreen requested');
+  assert.equal(ctl.chromeVisible, false, 'the header hides as the window goes fullscreen');
+  assert.deepEqual(windowEffects().at(-1), { type: 'window-fullscreen', value: true });
+});
+
+test('1A: activity before the threshold prevents entry and resets the clock', () => {
+  const { ctl, windowEffects, at } = makeController();
+  at(1_000_000 + IDLE_MS - 100);
+  ctl.activity(); // genuine mouse/key activity restarts the clock
+  at(1_000_000 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, false, 'activity reset the clock: no entry yet');
+  // Only IDLE_MS after the LAST activity does it engage.
+  at(1_000_000 + IDLE_MS - 100 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true);
+  assert.equal(windowEffects().at(-1).value, true);
+});
+
+test('1A: activity while auto-fullscreen exits it and the clock restarts', () => {
+  const { ctl, windowEffects, at } = makeController();
+  at(1_000_000 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true);
+  // A real interaction exits the auto fullscreen and reveals the chrome.
+  ctl.activity();
+  assert.equal(ctl.autoFullscreen, false);
+  assert.equal(ctl.wantsWindowFullscreen, false);
+  assert.equal(ctl.chromeVisible, true);
+  assert.deepEqual(windowEffects().at(-1), { type: 'window-fullscreen', value: false });
+  // The clock restarted: it must not re-enter until the next full idle window.
+  at(1_000_000 + IDLE_MS + IDLE_MS - 1);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, false, 'no re-entry before the full idle window elapses');
+  at(1_000_000 + IDLE_MS + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true, 're-engages after the next idle window');
+});
+
+test('1A: auto fullscreen never fires on internal pages or unfocused windows', () => {
+  // Internal (workspace) page: no auto entry, chrome stays.
+  const internal = makeController();
+  internal.at(1_000_000 + IDLE_MS);
+  internal.ctl.tick({ windowFocused: true, showingExternal: false });
+  assert.equal(internal.ctl.autoFullscreen, false);
+  assert.equal(internal.ctl.chromeVisible, true);
+
+  // Unfocused window: no auto entry.
+  const blurred = makeController();
+  blurred.at(1_000_000 + IDLE_MS);
+  blurred.ctl.tick({ windowFocused: false, showingExternal: true });
+  assert.equal(blurred.ctl.autoFullscreen, false);
+  assert.equal(blurred.ctl.chromeVisible, true);
+});
+
+test('1A: user fullscreen and media fullscreen suppress idle auto-entry', () => {
+  // The user already took the browser fullscreen: idle must not double-fire.
+  const user = makeController();
+  user.ctl.userToggle();
+  user.at(1_000_000 + IDLE_MS);
+  user.ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(user.ctl.autoFullscreen, false, 'no auto entry while user-fullscreen active');
+  assert.equal(user.ctl.userFullscreen, true);
+
+  // Media fullscreen uses window-maximize, never an OS transition: idle must
+  // not enter OS fullscreen on top of it.
+  const media = makeController();
+  media.ctl.mediaEnter('tab-a');
+  media.at(1_000_000 + IDLE_MS);
+  media.ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(media.ctl.autoFullscreen, false, 'no auto entry while media is fullscreen');
+  assert.equal(media.ctl.wantsWindowFullscreen, false, 'media fullscreen is not OS fullscreen');
+});
+
+test('1A: switching tabs exits auto fullscreen (no inconsistent state)', () => {
+  const { ctl, windowEffects, at } = makeController();
+  at(1_000_000 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true);
+  // Switching to another tab is activity: the window returns to windowed.
+  ctl.tabFocused('tab-b');
+  assert.equal(ctl.autoFullscreen, false);
+  assert.equal(ctl.wantsWindowFullscreen, false);
+  assert.deepEqual(windowEffects().at(-1), { type: 'window-fullscreen', value: false });
+});
+
+test('1A: closing the active tab exits auto fullscreen', () => {
+  const { ctl, windowEffects, at } = makeController();
+  at(1_000_000 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true);
+  ctl.tabClosed('tab-a');
+  assert.equal(ctl.autoFullscreen, false);
+  assert.equal(ctl.wantsWindowFullscreen, false);
+  assert.deepEqual(windowEffects().at(-1), { type: 'window-fullscreen', value: false });
+});
+
+test('1A: a stray OS drop of auto fullscreen keeps the intent (re-asserted)', () => {
+  const { ctl, at } = makeController();
+  at(1_000_000 + IDLE_MS);
+  ctl.tick({ windowFocused: true, showingExternal: true });
+  assert.equal(ctl.autoFullscreen, true);
+  // The OS drops fullscreen without an intentional exit: the intent survives.
+  ctl.windowFullscreenChanged(false);
+  assert.equal(ctl.autoFullscreen, true, 'stray drop does not clear the auto intent');
+  assert.equal(ctl.wantsWindowFullscreen, true);
+});

@@ -482,6 +482,31 @@ test('main process wiring (Electron stub)', async t => {
       'the layout returned below the chrome');
   });
 
+  await t.test('1A: ten idle seconds auto-enters the OS window fullscreen, activity exits it', async () => {
+    const view = tab1View; // tab-1 is the active tab, so its view gets laid out
+    // Before the idle window the window is windowed.
+    assert.equal(winStub().__fullscreen, false, 'starts windowed');
+
+    // Wait past the 10 s inactivity window (the idle timer ticks every 250 ms).
+    await new Promise(resolve => setTimeout(resolve, 10600));
+    assert.equal(winStub().__fullscreen, true, 'the OS window entered fullscreen after ten idle seconds');
+    assert.deepEqual(view.__bounds, { x: 0, y: 0, width: 1440, height: 1000 },
+      'the page view covers the full window while fullscreen');
+    const hidden = calls.sends.filter(s => s.channel === 'core:chrome-visibility' && s.payload === false);
+    assert.ok(hidden.length > 0, 'the header hides as the window goes fullscreen');
+
+    // A real mouse event is genuine activity: it exits the auto fullscreen,
+    // reveals the chrome and restores the windowed layout.
+    winStub().webContents.emit('before-mouse-event', {}, { type: 'mouseDown' });
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(winStub().__fullscreen, false, 'activity exited the auto fullscreen');
+    assert.deepEqual(view.__bounds, { x: 0, y: 96, width: 1440, height: 904 },
+      'the layout returned below the chrome');
+
+    await calls.ipcHandles.get('core:close')(fakeEvent(), 'tab-1');
+    await calls.ipcHandles.get('core:close')(fakeEvent(), 'tab-2');
+  });
+
   await t.test('closing a tab removes its view and state', async () => {
     await calls.ipcHandles.get('core:close')(fakeEvent(), 'tab-1');
     await calls.ipcHandles.get('core:close')(fakeEvent(), 'tab-2');
@@ -1460,6 +1485,38 @@ test('main process wiring (Electron stub)', async t => {
     } finally {
       await closeTabs('1b-1');
       for (const w of BrowserWindowStub.windows.filter(w => w.__dialog)) if (!w.__destroyed) w.close();
+    }
+  });
+
+  await t.test('2: right-click suppresses the native menu ONLY on a link, never on content', async () => {
+    // Regression for the right-click root cause: the context-menu handler
+    // used to preventDefault() unconditionally, so the native OS menu never
+    // appeared on text/images/media/normal content (copy/paste/save/reload
+    // were all lost). Fix: suppress only when `linkURL` is present (a link
+    // under the cursor, where the link-options dialog replaces the menu);
+    // otherwise leave the native menu intact so its real actions work.
+    cdpStub.pageStateEnabled = false;
+    cdpStub.attachEnabled = false;
+    const { view: page } = await freshTab('ctx-1', 'https://example.com/page');
+    try {
+      const wc = page.webContents;
+      const prevented = [];
+      const makeEvent = () => { const e = { preventDefault: () => prevented.push(true) }; return e; };
+
+      // Right-click ON a link: the native menu is suppressed (the dialog path).
+      wc.emit('context-menu', makeEvent(), { linkURL: 'https://example.com/target', linkText: 'target' });
+      assert.equal(prevented.length, 1, 'a link under the cursor suppresses the native menu');
+
+      // Right-click on ordinary content (no linkURL): the native menu is left
+      // intact so its real copy/paste/save/reload actions work.
+      wc.emit('context-menu', makeEvent(), { linkURL: '', hasImageContents: true });
+      assert.equal(prevented.length, 1, 'content under the cursor does NOT suppress the native menu');
+
+      // A right-click with no params object at all also leaves the menu intact.
+      wc.emit('context-menu', makeEvent());
+      assert.equal(prevented.length, 1, 'a context-menu with no params leaves the native menu intact');
+    } finally {
+      await closeTabs('ctx-1');
     }
   });
 

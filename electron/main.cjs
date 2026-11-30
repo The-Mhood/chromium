@@ -352,9 +352,10 @@ function verifyWindowFullscreen(expected) {
 fsCtl.onEffect(effect => {
   if (!win || win.isDestroyed()) return;
   if (effect.type === 'window-fullscreen' && win.isFullScreen() !== effect.value) {
-    // Browser (user) fullscreen only — media never comes through here.
-    // An intentional exit holds the re-assertion so the mid-session guard
-    // does not fight the user out of their own fullscreen.
+    // Browser fullscreen — user (F11 / dot) or idle-auto entry. Media never
+    // comes through here (it uses window-maximize). An intentional exit holds
+    // the re-assertion so the mid-session guard does not fight the user out
+    // of their own fullscreen.
     if (!effect.value) holdFullscreenReassert();
     win.setFullScreen(effect.value);
     settleLayout();
@@ -1348,13 +1349,20 @@ function wireBrowsingContents(contents, id, opts = {}) {
   // page keeps the anchor, so a real double still resolves.
   let lastMouseDown = null;
   let lastContextMenu = null;
-  // Suppress the native OS context menu on every browsing tab: the
-  // in-page link script (or the before-mouse-event fallback) opens the
-  // link-options dialog instead. The DOM `contextmenu` event still fires
-  // in the page, so the script's handler runs; only the OS menu is
-  // suppressed. Without this the native menu appears on Windows/Linux
-  // and steals the event before the dialog can show.
-  contents.on('context-menu', event => event.preventDefault());
+  // Right-click: the native OS context menu must appear for ordinary
+  // content so its real actions work (copy/paste text, copy/save images,
+  // media controls, reload, view-source...). A fake menu that only looks
+  // functional is not acceptable. The ONLY case where the native menu is
+  // suppressed is a link under the cursor: there the in-page link script
+  // (or the before-mouse-event fallback) opens the link-options dialog
+  // instead, which offers the same link actions. The context-menu event
+  // supplies `linkURL` synchronously, so the decision is exact and driven
+  // by the actual element under the cursor — never a blanket suppression
+  // and never an interception of every pointer event. Left, double and
+  // right clicks remain distinct (this only acts on the context-menu event).
+  contents.on('context-menu', (event, params) => {
+    if (params && params.linkURL) event.preventDefault();
+  });
 
   contents.on('before-mouse-event', (_event, input) => {
     try {
@@ -1621,7 +1629,11 @@ function wireBrowsingContents(contents, id, opts = {}) {
     }
     if (onF11 && input.type === 'keyDown') {
       if (input.key === 'F11') fsCtl.userToggle();
-      else if (input.key === 'Escape' && fsCtl.userFullscreen && !fsCtl.mediaActive) fsCtl.setUserFullscreen(false);
+      else if (input.key === 'Escape' && !fsCtl.mediaActive) {
+        // Escape reliably exits any browser fullscreen — user or idle-auto.
+        if (fsCtl.userFullscreen) fsCtl.setUserFullscreen(false);
+        else if (fsCtl.autoFullscreen) fsCtl.activity();
+      }
     }
   });
 
@@ -2574,7 +2586,12 @@ function createWindow() {
     if (input.type === 'keyDown' || input.type === 'char') fsCtl.activity();
     if (input.type === 'keyDown') {
       if (input.key === 'F11') fsCtl.userToggle();
-      else if (input.key === 'Escape' && fsCtl.userFullscreen && !fsCtl.mediaActive) fsCtl.setUserFullscreen(false);
+      else if (input.key === 'Escape' && !fsCtl.mediaActive) {
+        // Escape reliably exits any browser fullscreen — user or idle-auto.
+        // (Media fullscreen is left to the page's own Escape handling.)
+        if (fsCtl.userFullscreen) fsCtl.setUserFullscreen(false);
+        else if (fsCtl.autoFullscreen) fsCtl.activity();
+      }
     }
   });
   win.on('resize', () => { applyLayout(); measureChromeHeight(); });
@@ -2589,7 +2606,7 @@ function createWindow() {
     // stays in fullscreen through mouse activity and pauses; only a
     // deliberate exit or the media leaving ends it. Put it back now; the
     // 1 s re-assertion timer is the backstop for later glitches.
-    if (win && !win.isDestroyed() && fsCtl.userFullscreen && !win.isFullScreen()) {
+    if (win && !win.isDestroyed() && fsCtl.wantsWindowFullscreen && !win.isFullScreen()) {
       console.warn('[fullscreen] stray OS drop mid-session; re-asserting immediately');
       win.setFullScreen(true);
       verifyWindowFullscreen(true);
@@ -2612,6 +2629,7 @@ function createWindow() {
     clearInterval(fullscreenVerifyTimer);
     fsCtl.activeTabId = null;
     fsCtl.userFullscreen = false;
+    fsCtl.autoFullscreen = false;
     fsCtl.mediaTabId = null;
     fsCtl.chromeVisible = true;
     activeId = null;
