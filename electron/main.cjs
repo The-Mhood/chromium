@@ -360,6 +360,8 @@ fsCtl.onEffect(effect => {
     win.setFullScreen(effect.value);
     settleLayout();
     verifyWindowFullscreen(effect.value);
+    // Backstop for a stray OS drop mid-session (user or idle-auto fullscreen).
+    if (effect.value) armFullscreenReassert();
   }
   if (effect.type === 'window-maximize') {
     // The media leaving (or being abandoned) un-maximises on purpose —
@@ -434,11 +436,12 @@ function armFullscreenReassert() {
   fullscreenReassertTimer = setInterval(() => {
     if (!win || win.isDestroyed()) { disarmFullscreenReassert(); return; }
     const wantsUser = fsCtl.userFullscreen;
+    const wantsAuto = fsCtl.autoFullscreen;
     const wantsMediaMax = mediaMaximized && fsCtl.mediaActive;
-    if (!wantsUser && !wantsMediaMax) { disarmFullscreenReassert(); return; }
+    if (!wantsUser && !wantsAuto && !wantsMediaMax) { disarmFullscreenReassert(); return; }
     if (Date.now() < fsReassertHoldUntil) return;
     try {
-      if (wantsUser && !win.isFullScreen()) {
+      if ((wantsUser || wantsAuto) && !win.isFullScreen()) {
         console.warn('[fullscreen] window left OS fullscreen mid-session; re-asserting');
         win.setFullScreen(true);
         settleLayout();
@@ -1610,8 +1613,8 @@ function wireBrowsingContents(contents, id, opts = {}) {
       // user's browser fullscreen on the tab they are actually looking at.
       if (owned && fsCtl.userFullscreen) fsCtl.setUserFullscreen(false);
       // Keep the mid-session re-assertion only while a fullscreen session
-      // still runs in this window.
-      if (fsCtl.userFullscreen) armFullscreenReassert(); else disarmFullscreenReassert();
+      // still runs in this window (user, idle-auto, or media).
+      if (fsCtl.wantsWindowFullscreen || (mediaMaximized && fsCtl.mediaActive)) armFullscreenReassert(); else disarmFullscreenReassert();
     });
     contents.on('did-navigate', () => {
       // A committed navigation to a different document tears down any media

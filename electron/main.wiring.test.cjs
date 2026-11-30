@@ -495,6 +495,13 @@ test('main process wiring (Electron stub)', async t => {
     const hidden = calls.sends.filter(s => s.channel === 'core:chrome-visibility' && s.payload === false);
     assert.ok(hidden.length > 0, 'the header hides as the window goes fullscreen');
 
+    // A stray OS drop (taskbar click, Win+Down race) without the
+    // leave-full-screen event must be corrected by the re-assertion backstop:
+    // the window is put back into fullscreen within the re-assert interval.
+    winStub().__fullscreen = false;
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    assert.equal(winStub().__fullscreen, true, 'the re-assertion backstop restored the auto fullscreen');
+
     // A real mouse event is genuine activity: it exits the auto fullscreen,
     // reveals the chrome and restores the windowed layout.
     winStub().webContents.emit('before-mouse-event', {}, { type: 'mouseDown' });
