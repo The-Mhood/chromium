@@ -138,6 +138,13 @@ const popupTabByOpenUrl = new Map();
 // destroyed here and the user never sees a chip or a window.
 const inspectors = new Map();
 const COMMIT_TIMEOUT_MS = 6000;
+// Configurable so the commit-verification timeout can be exercised quickly
+// in tests (and tuned in the field) without a 6 s wait. Defaults to the
+// production value when unset or non-positive.
+function commitTimeoutMs() {
+  const v = Number(process.env.CHROMIUMCORE_COMMIT_TIMEOUT_MS);
+  return v > 0 ? v : COMMIT_TIMEOUT_MS;
+}
 // A browser context that never commits within this time is handed over as-is
 // (slow legitimate sites must not break); its first navigation stays watched.
 const defaults = {
@@ -1142,11 +1149,24 @@ function startCommitVerification({ url, sourceUrl, viaLinkClick = false, openerC
 
   record.timer = setTimeout(() => {
     if (!inspectors.has(contents.id)) return;
-    // Verification never finished (stalled ad server or very slow site):
-    // pass it through so ordinary sites keep working; its first navigation
-    // stays watched as a popunder fallback.
-    resolveInspector(contents, { block: false, url: record.url, reason: 'commit-timeout', watch: true });
-  }, COMMIT_TIMEOUT_MS);
+    // Verification never finished within the timeout. A SCRIPTED open that
+    // could not be vetted is treated as untrusted and BLOCKED — ad servers
+    // (especially rotating interstitial domains) are characteristically
+    // slow/stalled, and a scripted open that never commits a clean first
+    // frame must never become a visible tab (product rule: no advertising
+    // tab or window). Only a GENUINE user link click (viaLinkClick) keeps
+    // the pass-through, so an ordinary slow site the user explicitly
+    // clicked still opens; its first navigation stays watched as a
+    // popunder fallback.
+    if (record.viaLinkClick) {
+      resolveInspector(contents, { block: false, url: record.url, reason: 'commit-timeout', watch: true });
+    } else {
+      logPopup({ source: safeHost(record.sourceUrl), url: record.url, disposition: 'verify', decision: 'deny', reason: 'commit-timeout', created: false, stage: 'commit' });
+      recordBlocked('Pop-up', record.url, record.sourceUrl);
+      noticePopupBlocked(record.url, record.sourceUrl, 'commit-timeout');
+      resolveInspector(contents, { block: true, type: 'Pop-up', reason: 'commit-timeout', url: record.url });
+    }
+  }, commitTimeoutMs());
 
   contents.loadURL(url).catch(() => {}); // the did-fail-load path settles it
 }

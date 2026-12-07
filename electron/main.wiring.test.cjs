@@ -934,6 +934,57 @@ test('main process wiring (Electron stub)', async t => {
     await closeTabs('tab-9');
   });
 
+  // Commit-timeout hardening: a SCRIPTED open whose hidden inspector never
+  // commits a clean first frame within COMMIT_TIMEOUT_MS is BLOCKED — a
+  // stalled ad server (rotating interstitial domains are characteristically
+  // slow) must never become a visible tab. Only a genuine user link click
+  // (viaLinkClick) keeps the pass-through so ordinary slow sites still open.
+  // The timeout is shortened via CHROMIUMCORE_COMMIT_TIMEOUT_MS so the test
+  // does not wait the production 6 s.
+  await t.test('commit-timeout: a SCRIPTED open that never commits is blocked, no tab', async () => {
+    const { view: page, known } = await freshTab('to-1', 'https://slow-ad.example.com/');
+    const viewsBefore = winStub().contentView.__views.length;
+    process.env.CHROMIUMCORE_COMMIT_TIMEOUT_MS = '500';
+    try {
+      clickOn(page.webContents); // a real click piggybacked on by the ad script
+      page.webContents.__openHandler({ url: 'https://rotating-ad.example.net/landing', disposition: 'default' });
+      await settle();
+      assert.ok(!openPublished('https://rotating-ad.example.net/landing'), 'no tab before verification');
+      assert.ok(findInspector(known), 'a hidden inspector was created to verify the open');
+      // The inspector never commits (stalled ad server): wait past the timeout.
+      await new Promise(resolve => setTimeout(resolve, 350));
+      assert.ok(!openPublished('https://rotating-ad.example.net/landing'), 'the unvetted scripted open was NOT published');
+      assert.equal(findInspector(known), undefined, 'the inspector was destroyed after the timeout block');
+      assert.equal(winStub().contentView.__views.length, viewsBefore, 'no extra view remains');
+    } finally {
+      delete process.env.CHROMIUMCORE_COMMIT_TIMEOUT_MS;
+    }
+    await closeTabs('to-1');
+  });
+
+  // The flip side: a GENUINE user link click (viaLinkClick) that stalls must
+  // still pass through on timeout, so ordinary slow sites the user explicitly
+  // clicked keep working. Verified without asserting a view count (the harness
+  // records core:open-tab but does not materialise the tab view).
+  await t.test('commit-timeout: a genuine link-click open that stalls still passes through', async () => {
+    const { view: page, known } = await freshTab('to-2', 'https://slow-site.example.com/');
+    process.env.CHROMIUMCORE_COMMIT_TIMEOUT_MS = '500';
+    try {
+      clickOn(page.webContents);
+      // foreground-tab + fresh input + no CDP records -> the no-evidence gap
+      // case, treated as a user link click (viaLinkClick).
+      page.webContents.__openHandler({ url: 'https://slow-site.example.com/deep', disposition: 'foreground-tab' });
+      await settle();
+      assert.ok(findInspector(known), 'the link-click open is verified in the hidden inspector');
+      await new Promise(resolve => setTimeout(resolve, 350));
+      assert.ok(openPublished('https://slow-site.example.com/deep'), 'the user slow link still opens after the timeout');
+      assert.equal(findInspector(known), undefined, 'the inspector was torn down');
+    } finally {
+      delete process.env.CHROMIUMCORE_COMMIT_TIMEOUT_MS;
+    }
+    await closeTabs('to-2');
+  });
+
   // -----------------------------------------------------------------------
   // Hostile-page regression suite: the exact failure modes reported in the
   // field, driven against the real main process. "No advertising tab" means:
