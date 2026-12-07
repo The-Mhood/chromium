@@ -104,7 +104,37 @@ release should wait until (a) macOS is re-verified and passes, (b) Windows is
 physically tested, and (c) Android TV is at minimum run on a device (or its unit
 tests executed in a JDK/Android-SDK environment).
 
-## 6. Findings requiring action before release
+## 6. Field bug fixed during this audit (ad popup leak)
+
+**Report:** after navigating for a while, a new ad window passed through.
+
+**Root cause — commit-timeout auto-publish.** A scripted `window.open` whose
+hidden inspector never commits a clean first frame within `COMMIT_TIMEOUT_MS`
+(6 s) was **auto-published as a visible tab** with only a popunder watch
+armed. Rotating interstitial ad domains are characteristically slow/stalled,
+so an unvetted scripted ad open slipped through: the hidden inspector stalled,
+the 6 s timeout fired, the tab was published, and the real tab then loaded the
+ad fine. The popunder watch could not catch it because the ad URL **is** the
+intended URL (no domain jump).
+
+**Fix (commit `00e4c4c`):** on commit-timeout, a **scripted** open is now
+**blocked** (logged, counted, inspector destroyed, no tab). Only a genuine
+user link click (`viaLinkClick`) keeps the pass-through, so an ordinary slow
+site the user explicitly clicked still opens. The commit timeout is now
+configurable via `CHROMIUMCORE_COMMIT_TIMEOUT_MS` (default 6000) so the path
+is testable without a 6 s wait. Two wiring regression tests cover both
+branches. Desktop suite: **233/233**.
+
+**Residual risk (not fixed by this change):** a scripted ad that commits
+**fast** to a URL on the **same registrable domain** as the source page (e.g.
+a `ads.`/`promo.` subdomain, or an injected script on the page's own domain),
+is unlisted, and is not campaign-shaped, still passes commit verification —
+the cross-origin backstop only blocks *cross-registrable-domain* commits, and
+the blocklist/interstitial fingerprint cannot name an unlisted same-domain ad.
+To close that case precisely, the actual ad URL (or the `chromiumcore.log`
+`[popup]` trace of the `reason`) is needed.
+
+## 7. Findings requiring action before release
 
 1. **macOS rectification unverified.** The three fixes (idle auto-fullscreen,
    right-click link suppression, download-gesture ad-tab block) are
@@ -124,14 +154,17 @@ tests executed in a JDK/Android-SDK environment).
    differs on edge inputs (IPv6, numeric-TLD). Decide whether to align or
    document.
 
-## 7. New work in this audit
+## 8. New work in this audit
 
 - **Commit `5b628f8`** — `test(fullscreen): cover the Windows media-fullscreen
   native setFullScreen branch`. Stubs `process.platform = 'win32'` via
   `Object.defineProperty` and asserts the native-fullscreen enter/leave path
   independently of the macOS/maximize path. Pushes the desktop suite to 231/231.
+- **Commit `00e4c4c`** — `fix(popups): block a scripted open that fails commit
+  verification within the timeout`. Closes the field ad-popup leak (see §6);
+  adds two commit-timeout regression tests. Desktop suite now **233/233**.
 
-## 8. How to run the desktop regression
+## 9. How to run the desktop regression
 
 ```bash
 npm ci --ignore-scripts && npm run build
